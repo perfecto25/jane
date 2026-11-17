@@ -48,20 +48,23 @@ module Jane
       property free_memory : String
       property memory_usage : String
       property jane_version : String
+      # Only present with `set top_procs on`.
+      @[JSON::Field(emit_null: false)]
+      property top_procs : TopProcs::Result?
       def initialize(
         @hostname, @os, @kernel, @uptime, @cpu_model, @cpu_cores, @cpu_usage,
-        @load_avg, @total_memory, @used_memory, @free_memory, @memory_usage, @jane_version
+        @load_avg, @total_memory, @used_memory, @free_memory, @memory_usage, @jane_version,
+        @top_procs = nil
         )
       end
     end
 
-    def get_metrics
+    def get_metrics(top_procs : Bool = false)
       cpu_info = Cpu.read_cpu_info
       mem_info = Memory.read_memory_info
       uptime = read_uptime
       load_avg = Cpu.read_loadavg
       cpu_usage = Cpu.calculate_cpu_usage
-      puts mem_info[:total]
       Metrics.new(
         hostname: read_hostname,
         os: read_os_info,
@@ -75,7 +78,8 @@ module Jane
         used_memory: format_bytes(mem_info[:used].as(Int64)),
         free_memory: format_bytes(mem_info[:available].as(Int64)),
         memory_usage: "%.2f%%" % mem_info[:usage_pct].as(Float64),
-        jane_version: Jane::VERSION
+        jane_version: Jane::VERSION,
+        top_procs: top_procs ? TopProcs.collect : nil
       )
     end
 

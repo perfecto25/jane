@@ -1,5 +1,7 @@
 ## ast.cr — syntax tree produced by Conf::Parser from a Monit-style control file
 
+require "../rules/schedule"
+
 module Jane
   module Conf
     # Source position, carried by every node so errors and warnings can point
@@ -107,6 +109,7 @@ module Jane
       property attrs = {} of String => String   # path, matching, pidfile, interface, address, port, timeout
       property rules = [] of Rule
       property tags = [] of String
+      property schedules = [] of ScheduleWindow # `schedule <days> <times>` stanzas, validated by the parser
       property every : String? = nil            # "15" (cycles) or a cron spec string
       property depends = [] of String
       property start_program : String? = nil
@@ -120,7 +123,7 @@ module Jane
     # A `set ...` statement. `args` keeps the remaining words as key/value
     # pairs where that makes sense (e.g. port → 25900).
     class Setting
-      property key : String                     # cycle, log, hq, mailserver, alert
+      property key : String                     # cycle, log, hq, metrics, top_procs, mailserver, alert
       property value : String
       property args = {} of String => String
       property pos : Pos

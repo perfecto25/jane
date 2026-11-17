@@ -69,6 +69,27 @@ module Jane
     # core busy), like Monit. Processes that started since the previous
     # snapshot are counted from 0.
     def cpu_percent(pids : Array(Int32)) : Float64
+      cur, prev, elapsed = cpu_window
+      return 0.0 if elapsed <= 0
+
+      used = pids.sum(0_i64) { |pid| jiffies_used(cur, prev, pid) }
+      (used.to_f64 / CLK_TCK) / (elapsed * System.cpu_count) * 100.0
+    end
+
+    # CPU usage of every process over the same window, keyed by pid.
+    def cpu_by_pid : Hash(Int32, Float64)
+      cur, prev, elapsed = cpu_window
+      result = {} of Int32 => Float64
+      return result if elapsed <= 0
+      cur.entries.each_key do |pid|
+        result[pid] = (jiffies_used(cur, prev, pid).to_f64 / CLK_TCK) / (elapsed * System.cpu_count) * 100.0
+      end
+      result
+    end
+
+    # Current and previous snapshots and the seconds between them; takes a
+    # second snapshot 100 ms later if there is no usable previous one.
+    private def cpu_window : Tuple(Snapshot, Snapshot, Float64)
       cur = snapshot
       prev = @@previous
       if prev.nil? || cur.taken_at - prev.taken_at < 0.05
@@ -76,17 +97,17 @@ module Jane
         prev = cur
         cur = rescan
       end
-      elapsed = cur.taken_at - prev.taken_at
-      return 0.0 if elapsed <= 0
+      {cur, prev, cur.taken_at - prev.taken_at}
+    end
 
-      used = pids.sum(0_i64) do |pid|
-        now = cur.entries[pid]?
-        next 0_i64 unless now
-        before = prev.entries[pid]?
-        base = before && before.start_ticks == now.start_ticks ? before.jiffies : 0_i64
-        Math.max(now.jiffies - base, 0_i64)
-      end
-      (used.to_f64 / CLK_TCK) / (elapsed * System.cpu_count) * 100.0
+    # CPU jiffies a pid used between two snapshots (a process that started
+    # since `prev` counts from 0).
+    private def jiffies_used(cur : Snapshot, prev : Snapshot, pid : Int32) : Int64
+      now = cur.entries[pid]?
+      return 0_i64 unless now
+      before = prev.entries[pid]?
+      base = before && before.start_ticks == now.start_ticks ? before.jiffies : 0_i64
+      Math.max(now.jiffies - base, 0_i64)
     end
 
     # Seconds since the process started.
@@ -160,17 +181,68 @@ module Jane
 
       rb = wb = r = w = 0.0
       live.each do |pid|
-        samples = @@io_samples[pid]?
-        next unless samples && samples.size == 2
-        a, b = samples[0], samples[1]
-        elapsed = b.taken_at - a.taken_at
-        next if elapsed <= 0
-        rb += Math.max(b.stat.read_bytes - a.stat.read_bytes, 0_i64) / elapsed
-        wb += Math.max(b.stat.write_bytes - a.stat.write_bytes, 0_i64) / elapsed
-        r += Math.max(b.stat.reads - a.stat.reads, 0_i64) / elapsed
-        w += Math.max(b.stat.writes - a.stat.writes, 0_i64) / elapsed
+        next unless rate = pid_io_rate(pid)
+        rb += rate.read_bytes
+        wb += rate.write_bytes
+        r += rate.reads
+        w += rate.writes
       end
       IORate.new(rb, wb, r, w)
+    end
+
+    # Disk I/O rate of every process Jane is allowed to read, keyed by pid.
+    # Unlike `io_rate`, processes whose /proc/<pid>/io is off limits (other
+    # users', when not root) are skipped instead of raising.
+    def io_rates_by_pid(pids : Array(Int32)) : Hash(Int32, IORate)
+      prune_io_samples
+      snap = snapshot
+      live = pids.select { |p| snap.entries.has_key?(p) }
+
+      needs_baseline = live.reject do |p|
+        begin
+          sample_io(p, snap.entries[p].start_ticks)
+        rescue IOAccessError
+          true # skipped for good; don't wait for it
+        end
+      end
+      needs_baseline.reject! { |p| !readable_io?(p) }
+      unless needs_baseline.empty?
+        sleep 100.milliseconds
+        needs_baseline.each do |p|
+          begin
+            sample_io(p, snap.entries[p].start_ticks, force: true)
+          rescue IOAccessError
+          end
+        end
+      end
+
+      result = {} of Int32 => IORate
+      live.each do |pid|
+        if rate = pid_io_rate(pid)
+          result[pid] = rate
+        end
+      end
+      result
+    end
+
+    private def readable_io?(pid : Int32) : Bool
+      !read_io(pid).nil?
+    rescue IOAccessError
+      false
+    end
+
+    # Rate between a pid's last two samples, nil until it has two.
+    private def pid_io_rate(pid : Int32) : IORate?
+      samples = @@io_samples[pid]?
+      return nil unless samples && samples.size == 2
+      a, b = samples[0], samples[1]
+      elapsed = b.taken_at - a.taken_at
+      return nil if elapsed <= 0
+      IORate.new(
+        Math.max(b.stat.read_bytes - a.stat.read_bytes, 0_i64) / elapsed,
+        Math.max(b.stat.write_bytes - a.stat.write_bytes, 0_i64) / elapsed,
+        Math.max(b.stat.reads - a.stat.reads, 0_i64) / elapsed,
+        Math.max(b.stat.writes - a.stat.writes, 0_i64) / elapsed)
     end
 
     def read_io(pid : Int32) : IOStat?
@@ -185,6 +257,8 @@ module Jane
       raise IOAccessError.new("cannot read /proc/#{pid}/io (permission denied; run Jane as root or as the process owner)")
     rescue File::NotFoundError
       nil
+    rescue IO::Error
+      nil # open succeeded but the read was refused or the process vanished
     end
 
     # Adds a sample unless the newest one is less than MAX_AGE old (several

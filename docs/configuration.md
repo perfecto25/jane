@@ -8,6 +8,8 @@ This page covers the global settings, tags and include files. [Control file](con
 set cycle 10
 set log /var/log/jane.log level info
 set hq hq.example.com port 25900
+set metrics on
+set top_procs on
 set mailserver smtp.example.com port 25
 set alert ops@example.com cc oncall@example.com
 include /etc/jane/conf.d/*.conf
@@ -29,6 +31,8 @@ All settings are optional.
 | `set log syslog [level <level>]` | syslog, `info` | Log to stdout (see note) |
 | `set log <file> [level <level>]` | | Log to a file. Levels: `debug`, `info`, `warn`, `error`, `fatal`. |
 | `set hq <host> [port <n>]` | off; port `80` | Send results to a Jane HQ server. With HQ set, the agent sends no email. See [Daemon and alerting](daemon.md). |
+| `set metrics on\|off` | `on` | Send host metrics (CPU, memory, load, uptime, host info) to HQ every cycle. `off` omits the `metrics` key from the payload; checks, `unmonitored` and `config` are still sent. Only matters in HQ mode. See [Metrics](daemon.md#metrics). |
+| `set top_procs on\|off` | `off` | Add a `top_procs` object to the metrics: the 30 busiest processes by memory, CPU and disk I/O. Each entry carries the full command line, run time and owner. Needs `set metrics on`. Disk I/O of other users' processes is only visible when Jane runs as root. Per-process network usage is not included. The command line goes to HQ as is, so it can expose secrets. See [Top processes](daemon.md#top-processes). |
 | `set mailserver <host> [port <n>]` | port `25` | SMTP server for alert emails (used when HQ is not set) |
 | `set alert <email> [cc <email>]` | | Who gets alert emails. A second `set alert` line becomes the cc. One recipient plus one cc are supported. |
 | `include <glob>` | | Parse the matching files (see [Include files](#include-files)) |

@@ -15,11 +15,11 @@ module Jane
     INDENT = 4
 
     TOP_LEVEL = %w(check set include)
-    MEMBER_WORDS = %w(if group tag every depends start stop restart timeout port path pidfile
+    MEMBER_WORDS = %w(if group tag schedule every depends start stop restart timeout port path pidfile
       interface address matching with using and)
     # Words that need a value after them; ending a line on one means the
     # statement is split across lines.
-    NEEDS_VALUE = %w(path pidfile interface address matching port timeout with using and every
+    NEEDS_VALUE = %w(path pidfile interface address matching port timeout with using and every schedule
       depends on group tag)
 
     def self.style_issues(text : String) : Array(Issue)

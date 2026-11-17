@@ -43,6 +43,10 @@ module Jane
       end
     end
 
+    def debug? : Bool
+      @log.level <= Log::Severity::Debug
+    end
+
     def debug(message : String)
       @log.debug { message }
     end

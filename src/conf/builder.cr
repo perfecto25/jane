@@ -29,6 +29,8 @@ module Jane
         @cycle = 10
         @log = LogConfig.new("syslog", nil, "info")
         @hq = nil.as(HQConfig?)
+        @metrics = true
+        @top_procs = false
         @mail_server = nil.as(Setting?)
         @alert_to = [] of Setting
 
@@ -57,7 +59,7 @@ module Jane
 
         checks = CheckConfig.new(@cpu, @memory, @filesystems, @interfaces, @connections, @bandwidths, @processes, @files, @programs)
         defaults = DefaultsConfig.new(cycle: @cycle)
-        Config.new(@log, checks, defaults, @hq, build_alert)
+        Config.new(@log, checks, defaults, @hq, build_alert, @metrics, @top_procs)
       end
 
       # ---------------------------------------------------------------- settings
@@ -80,6 +82,10 @@ module Jane
                  end
         when "hq"
           @hq = HQConfig.new(s.value, (s.args["port"]? || "80").to_i32, true)
+        when "metrics"
+          @metrics = s.value == "on"
+        when "top_procs"
+          @top_procs = s.value == "on"
         when "mailserver"
           @mail_server = s
         when "alert"
@@ -203,11 +209,13 @@ module Jane
           cpu = CPUCheck.new(levels(usage, svc), levels(iowait, svc), loadavg.map { |l| levels(l, svc) }, svc.tags.dup)
           cpu.loadavg_per_core = per_core.map { |l| levels(l, svc) }
           cpu.every = every
+          cpu.schedule = Schedule.new(svc.schedules)
           @cpu = cpu
         end
         unless memory.empty? && swap.empty?
           mem = MemoryCheck.new(levels(memory, svc), svc.tags.dup, levels(swap, svc))
           mem.every = every
+          mem.schedule = Schedule.new(svc.schedules)
           @memory = mem
         end
         warn(svc.pos, "'check system #{svc.name}' has no supported rules") if @cpu.nil? && @memory.nil?
@@ -246,6 +254,7 @@ module Jane
         fs = FilesystemCheck.new(path, levels(usage, svc), svc.tags.dup)
         fs.rules = rules
         fs.every = every
+        fs.schedule = Schedule.new(svc.schedules)
         @filesystems[svc.name] = fs
       end
 
@@ -269,6 +278,7 @@ module Jane
         path = require_attr(svc, "path")
         file = FileCheck.new(path, tags: svc.tags.dup)
         file.every = every
+        file.schedule = Schedule.new(svc.schedules)
         file.kind = kind
         svc.rules.each do |rule|
           # size, checksum and content only make sense for regular files
@@ -332,6 +342,7 @@ module Jane
         end
         process = ProcessCheck.new(nil, match, pidfile, svc.tags.dup)
         process.every = every
+        process.schedule = Schedule.new(svc.schedules)
         svc.rules.each do |rule|
           case rule.test
           when "not exist"
@@ -409,6 +420,7 @@ module Jane
         end
         prog = ProgramCheck.new(command, timeout, rules, svc.tags.dup)
         prog.every = every
+        prog.schedule = Schedule.new(svc.schedules)
         @programs[svc.name] = prog
       end
 
@@ -432,6 +444,7 @@ module Jane
           name += " (#{seen[probe.port]})" if seen[probe.port] > 1
           conn = ConnectionCheck.new(nil, address, probe.port, svc.tags.dup)
           conn.every = every
+          conn.schedule = Schedule.new(svc.schedules)
           conn.policy = policy
           conn.expect = probe.expect
           conn.probe = probe
@@ -449,6 +462,7 @@ module Jane
         end
         net = InterfaceCheck.new(nil, iface, svc.tags.dup)
         net.every = every
+        net.schedule = Schedule.new(svc.schedules)
         svc.rules.each do |rule|
           if rule.test == "link down" || rule.test == "failed link"
             net.policy = policy_for(svc, rule)
@@ -488,6 +502,7 @@ module Jane
         end
         bw = BandwidthCheck.new(nil, address, port, limit, svc.tags.dup)
         bw.every = every
+        bw.schedule = Schedule.new(svc.schedules)
         bw.policy = policy
         @bandwidths[svc.name] = bw
       end

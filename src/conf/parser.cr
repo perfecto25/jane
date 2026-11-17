@@ -175,6 +175,12 @@ module Jane
           setting = Setting.new("hq", expect_value("an HQ host after 'set hq'"), set_tok.pos)
           parse_port_arg(setting)
           @document.settings << setting
+        when "metrics", "top_procs"
+          value = expect_value("'on' or 'off' after 'set #{key}'")
+          unless {"on", "off"}.includes?(value.downcase)
+            error("expected 'on' or 'off' after 'set #{key}', found '#{value}'", key_tok)
+          end
+          @document.settings << Setting.new(key, value.downcase, set_tok.pos)
         when "mailserver"
           setting = Setting.new("mailserver", expect_value("an SMTP host after 'set mailserver'"), set_tok.pos)
           parse_port_arg(setting)
@@ -248,6 +254,8 @@ module Jane
               service.every = expect_integer("a number of cycles after 'every'").to_s
               expect_word("cycles", "cycle")
             end
+          elsif tok.word?("schedule")
+            parse_schedule(service)
           elsif tok.word?("group") || tok.word?("tag")
             advance
             service.tags.concat(parse_word_list("a #{tok.text.downcase} name"))
@@ -502,6 +510,35 @@ module Jane
       end
 
       # ---------------------------------------------------------------- helpers
+
+      # schedule <day>[-<day>][,<day>...] <start>-<end>
+      private def parse_schedule(service : Service)
+        kw = advance
+        days_tok = current
+        spec_tokens = parse_word_list("a day or day range (mon, mon-fri, sat,sun) after 'schedule'")
+        times_tok = current
+        times = expect_value("a time range (08:00-16:00 or 8am-4pm) after the days")
+        days = begin
+          ScheduleWindow.parse_days(spec_tokens)
+        rescue ex : ScheduleError
+          error(ex.message.not_nil!, days_tok)
+        end
+        start_min, end_min = begin
+          ScheduleWindow.parse_times(times)
+        rescue ex : ScheduleError
+          error(ex.message.not_nil!, times_tok)
+        end
+
+        window = ScheduleWindow.new(days, start_min, end_min, "#{spec_tokens.join(",")} #{times}", kw.pos.line)
+        service.schedules.each do |other|
+          shared = window.overlap(other)
+          next if shared.empty?
+          names = shared.map { |d| ScheduleWindow::DAY_NAMES[d] }.join(", ")
+          error("schedule '#{window.text}' overlaps schedule '#{other.text}' (line #{other.line}) on #{names}; " \
+                "schedules of one check must not overlap", kw)
+        end
+        service.schedules << window
+      end
 
       private def parse_word_list(what : String) : Array(String)
         list = [expect_value(what)]

@@ -1,5 +1,6 @@
 require "colorize"
 require "./rules/policy"
+require "./rules/schedule"
 require "./conf/ast"
 
 module Jane
@@ -13,8 +14,11 @@ module Jane
     property hq : HQConfig? | Nil
     property defaults : DefaultsConfig
     property alert : AlertConfig?
+    property metrics : Bool # `set metrics on|off`: send host metrics to HQ (default on)
 
-    def initialize(@log, @check, @defaults, @hq = nil, @alert = nil)
+    property top_procs : Bool # `set top_procs on|off`: add the busiest processes to the metrics (default off)
+
+    def initialize(@log, @check, @defaults, @hq = nil, @alert = nil, @metrics = true, @top_procs = false)
     end
 
     # Loads a Monit-style control file (see docs/control-file.md), printing
@@ -142,6 +146,7 @@ module Jane
 
   class CPUCheck
     property every : Int32 = 1 # run every N cycles
+    property schedule : Schedule = Schedule.new # `schedule` stanzas; empty = always
     property usage : Array(Threshold)
     property iowait : Array(Threshold)
     property loadavg : Array(Array(Threshold)) # levels per period: [1min, 5min, 15min]
@@ -155,6 +160,7 @@ module Jane
 
   class MemoryCheck
     property every : Int32 = 1 # run every N cycles
+    property schedule : Schedule = Schedule.new # `schedule` stanzas; empty = always
     property usage : Array(Threshold)
     property swap : Array(Threshold)
     property tags : Array(String)
@@ -165,6 +171,7 @@ module Jane
 
   class FilesystemCheck
     property every : Int32 = 1 # run every N cycles
+    property schedule : Schedule = Schedule.new # `schedule` stanzas; empty = always
     property path : String
     property usage : Array(Threshold)
     property tags : Array(String)
@@ -182,6 +189,7 @@ module Jane
 
   class InterfaceCheck
     property every : Int32 = 1 # run every N cycles
+    property schedule : Schedule = Schedule.new # `schedule` stanzas; empty = always
     property policy : Policy = Policy.new
     property name : String?
     property interface : String
@@ -193,6 +201,7 @@ module Jane
 
   class ConnectionCheck
     property every : Int32 = 1 # run every N cycles
+    property schedule : Schedule = Schedule.new # `schedule` stanzas; empty = always
     property policy : Policy = Policy.new
     property name : String?
     property address : String
@@ -207,6 +216,7 @@ module Jane
 
   class BandwidthCheck
     property every : Int32 = 1 # run every N cycles
+    property schedule : Schedule = Schedule.new # `schedule` stanzas; empty = always
     property policy : Policy = Policy.new
     property name : String?
     property address : String
@@ -220,6 +230,7 @@ module Jane
 
   class ProcessCheck
     property every : Int32 = 1 # run every N cycles
+    property schedule : Schedule = Schedule.new # `schedule` stanzas; empty = always
     property policy : Policy = Policy.new
     property name : String?
     property match : String?
@@ -233,6 +244,7 @@ module Jane
 
   class FileCheck
     property every : Int32 = 1 # run every N cycles
+    property schedule : Schedule = Schedule.new # `schedule` stanzas; empty = always
     property path : String
     property user : String?
     property group : String?
@@ -475,6 +487,7 @@ module Jane
     property rules : Array(ProgramRule)
     property tags : Array(String)
     property every : Int32 = 1
+    property schedule : Schedule = Schedule.new # `schedule` stanzas; empty = always
     property policy : Policy = Policy.new # for the timeout result
 
     def initialize(@command, @timeout = nil, @rules = [] of ProgramRule, @tags = [] of String)

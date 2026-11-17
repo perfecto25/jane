@@ -16,7 +16,7 @@ These modes are exclusive. With HQ enabled, no email is sent from the agent.
 Each mode loops forever:
 
 ```
-run due checks (`every`) → drop unmonitored tags (state.json) → rule engine (cycle windows, actions) → send / alert → sleep cycle
+run due checks (`every`, `schedule`) → drop unmonitored tags (state.json) → rule engine (cycle windows, actions) → send / alert → sleep cycle
 ```
 
 If a cycle raises an error, the error is logged (`Error in daemon loop` / `Error in alert loop`) and the loop continues with the next cycle.
@@ -30,10 +30,7 @@ Every cycle Jane builds this payload:
 ```json
 {
   "checks":      [ /* Monitor::Check objects, see architecture.md */ ],
-  "metrics":     { "hostname": "...", "os": "...", "kernel": "...", "uptime": "...",
-                   "cpu_model": "...", "cpu_cores": 6, "cpu_usage": "...", "load_avg": "...",
-                   "total_memory": "...", "used_memory": "...", "free_memory": "...",
-                   "memory_usage": "...", "jane_version": "0.1.0" },
+  "metrics":     { /* host metrics, see "Metrics" below; omitted with `set metrics off` */ },
   "unmonitored": [ "tag1", "tag2" ],
   "config":      { "format": "control", "source": "<text of the main control file>" }
 }
@@ -43,9 +40,74 @@ Every cycle Jane builds this payload:
 
 Notes:
 
+- A check's `status` is `ok`, `alert`, or `unmonitored`. `unmonitored` means the check is outside its `schedule` windows and was not run; see [Schedules](control-file.md#schedules). HQ should not count it as ok or as failing.
+- `metrics` is optional: HQ must cope with the key being absent.
 - `checks` already excludes unmonitored checks.
 - `config` is re-read from disk each cycle and only covers the main file, not the include files.
 - If the send fails (for example HQ is down), the failure is logged and the payload is dropped. Nothing is buffered or retried.
+
+### Metrics
+
+Host metrics are sent in every HQ cycle unless you turn them off with `set metrics off` (default `on`). `checks`, `unmonitored` and `config` are sent either way. The setting has no effect in standalone alert mode, which sends nothing to HQ.
+
+```json
+"metrics": {
+  "hostname": "web1", "os": "Fedora Linux 43", "kernel": "6.19.14-200.fc43.x86_64", "uptime": "5d 6h 12m",
+  "cpu_model": "...", "cpu_cores": 6, "cpu_usage": "12.50%", "load_avg": "0.52, 0.40, 0.35",
+  "total_memory": "31.20 GB", "used_memory": "9.80 GB", "free_memory": "21.40 GB",
+  "memory_usage": "31.41%", "jane_version": "0.1.0",
+  "top_procs": { /* only with `set top_procs on`, see below */ }
+}
+```
+
+Values such as `cpu_usage` and the memory sizes are formatted strings, not numbers.
+
+### Top processes
+
+`set top_procs on` (default `off`, needs `set metrics on`) adds `metrics.top_procs`, the busiest processes on the host, ranked three ways:
+
+```json
+"top_procs": {
+  "by_memory":  [ /* up to 30 entries, largest resident memory first */ ],
+  "by_cpu":     [ /* up to 30 entries, highest CPU first; idle processes skipped */ ],
+  "by_disk_io": [ /* up to 30 entries, highest read + write rate first; idle processes skipped */ ]
+}
+```
+
+Each entry looks like this (the same process has the same values in every list it appears in):
+
+```json
+{
+  "pid": 14360, "name": "chrome",
+  "cpu_pct": 5.56, "rss_bytes": 1083265024,
+  "io_read_bps": 0.0, "io_write_bps": 0.0,
+  "details": {
+    "cmdline": "/opt/google/chrome/chrome --type=renderer --lang=en-US ...",
+    "uptime_seconds": 454732,
+    "user": "mreider"
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `pid`, `name` | Process id and its short name (`/proc/<pid>/comm`). |
+| `cpu_pct` | CPU use as a percentage of the whole machine (100 = every core busy), measured since the previous cycle. A process that started since then counts from zero. |
+| `rss_bytes` | Resident memory, in bytes. |
+| `io_read_bps`, `io_write_bps` | Bytes per second actually read from and written to storage (page-cache hits don't count). **Omitted** when `/proc/<pid>/io` can't be read, which is the case for other users' processes unless Jane runs as root. |
+| `details.cmdline` | Full command line with every argument. Kernel threads have none and show as `[name]`. |
+| `details.uptime_seconds` | Seconds since the process started. |
+| `details.user` | Owner of the process; the uid if it has no name. |
+
+Notes:
+
+- Rates and `cpu_pct` need two samples. On the first cycle Jane waits 100 ms for a second one; after that it compares with the previous cycle.
+- Per-process network usage is not reported: Linux keeps no per-process packet counters in `/proc`.
+- `cmdline` is sent exactly as the process was started, so secrets passed as arguments (tokens, passwords) go to HQ. Keep that in mind before enabling `top_procs` on hosts that run such processes.
+
+### Debug logging
+
+With `set log ... level debug`, the metrics sent each cycle are also logged, as `Metrics sent to HQ: {...}`.
 
 ## Standalone alert mode
 
@@ -56,7 +118,8 @@ The `Alerter` remembers the last status of each check by name, in memory. After 
 - Alerts are edge-triggered. A check that stays in alert does not send repeated emails, unless it has several threshold levels and climbs to a higher one (e.g. memory > 80% → > 90%). Falling back to a lower level sends nothing.
 - No recovery ("back to ok") email is sent.
 - State is not persisted. After a restart, every check that is currently in alert sends an email again.
-- Unmonitored checks are removed before the alerter sees them. If you unmonitor a failing check and later re-monitor it while it is still failing, it alerts again.
+- Checks unmonitored by tag are removed before the alerter sees them. If you unmonitor a failing check and later re-monitor it while it is still failing, it alerts again.
+- Checks outside their `schedule` reach the alerter as `unmonitored` and never alert. A check that is still failing when its window reopens alerts again.
 
 ### Email details
 

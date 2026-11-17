@@ -19,6 +19,11 @@ module Jane
       @cycle += 1
     end
 
+    # The results of the check's last run, if it has run.
+    def last(key : String) : Array(Monitor::Check)?
+      @cache[key]?
+    end
+
     def run(key : String, every : Int32, & : -> Array(Monitor::Check)) : Array(Monitor::Check)
       cached = @cache[key]?
       last = @last_run[key]?

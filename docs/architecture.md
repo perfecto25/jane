@@ -27,6 +27,8 @@ Jane is a single binary with three main jobs:
 | `src/utils/generate.cr` | Prints a starter control file for the host (`jane -g`). |
 | `src/lint.cr` | The control file linter and fixer (`jane -l`, `jane -l --fix`): style rules layered on top of the parser's syntax check. |
 | `src/info.cr` | Host info table (`jane -i`) and the `Metrics` struct sent to HQ. |
+| `src/rules/schedule.cr` | `schedule` stanzas: day and time parsing, validation, and the `active?(time)` test used by `Monitor.perform_checks`. |
+| `src/utils/topprocs.cr` | The top 30 processes by memory, CPU and disk I/O for `set top_procs on`, built on `proctable.cr`. |
 | `src/daemon.cr` | The daemon loops (HQ and standalone alert) and serialization for HQ. |
 | `src/alert.cr` | `Alerter`, which sends an email on ok → alert transitions (and when a multi-level check climbs a level) using a minimal built-in SMTP client. |
 | `src/state.cr` | Reads and writes `state.json` (the list of unmonitored tags). |
@@ -38,7 +40,7 @@ Every mode that evaluates checks runs the same path:
 
 1. **Load config.** `Config.from_file(path)` lexes and parses the control file, following `include` statements, and builds the config objects. Warnings are printed with their file and line. On an error, Jane aborts with `Error parsing config file: …`.
 2. **Run checks.** `Monitor.perform_checks(config)` walks the check types in a fixed order: CPU → memory → filesystems → network interfaces → network connections → bandwidth → processes → files. Each util module returns an `Array(Monitor::Check)`. The tags from the check's config block are appended to every result it produces.
-3. **Filter unmonitored.** The list of unmonitored tags is read from `state.json`. Any result that carries one of those tags is dropped. The status table lists those results separately.
+3. **Filter unmonitored.** The list of unmonitored tags is read from `state.json`. Any result that carries one of those tags is dropped. The status table lists those results separately. In the daemon, a check outside its `schedule` comes back from step 2 as an `unmonitored` result (it was not run); it skips the rule engine but is still sent to HQ.
 4. **Output.** The results are rendered as a table (`-s`), sent to HQ, or passed to the alerter (`-d`).
 
 Checks run **sequentially in a single fiber**. A slow check delays the ones after it, for example a connection timing out or a long `iperf3` run. In daemon mode the actual interval is therefore `cycle` seconds of sleep *plus* the time the checks took.

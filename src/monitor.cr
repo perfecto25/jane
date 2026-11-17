@@ -30,7 +30,7 @@ module Jane
       include JSON::Serializable
 
       getter name : String
-      getter status : String         # "ok" or "alert"
+      getter status : String         # "ok", "alert", or "unmonitored" (outside its schedule)
       getter current : String        # current measured value
       getter threshold : String      # configured threshold / expected value
       getter message : String        # human-readable explanation
@@ -62,7 +62,27 @@ module Jane
 
       # Copy with another name (used by collapse_levels).
       def renamed(name : String) : Check
-        copy(name, @status == "alert" ? :alert : :ok, @message)
+        status = case @status
+                 when "alert"       then :alert
+                 when "unmonitored" then :unmonitored
+                 else                    :ok
+                 end
+        copy(name, status, @message)
+      end
+
+      # Copy shown as "unmonitored": the check isn't being run right now (it
+      # is outside its `schedule`). The measured value is dropped, being stale.
+      def unmonitored(message : String) : Check
+        c = Check.new(@name, :unmonitored, "-", @threshold, message, @tags.dup, @description, @policy)
+        c.group = @group
+        c.group_name = @group_name
+        c.level = @level
+        c
+      end
+
+      # Not run, so it has no ok/alert verdict and never alerts.
+      def unmonitored? : Bool
+        @status == "unmonitored"
       end
 
       private def copy(name : String, status : Symbol, message : String) : Check
@@ -94,58 +114,59 @@ module Jane
     # ------------------------------------------------------------------
     #
     # With a Scheduler (daemon mode), checks with `every N` only run every Nth
-    # cycle; otherwise every check runs.
+    # cycle and checks with `schedule` stanzas only inside those windows;
+    # otherwise every check runs.
     def self.perform_checks(config : Config, scheduler : Scheduler? = nil) : Array(Check)
       results = [] of Check
       checks = config.check
 
       if cpu_check = checks.cpu
-        results.concat scheduled(scheduler, "cpu", cpu_check.every, cpu_check.tags) { Cpu.check_cpu(cpu_check) }
+        results.concat scheduled(scheduler, "cpu", cpu_check.every, cpu_check.schedule, cpu_check.tags) { Cpu.check_cpu(cpu_check) }
       end
 
       if mem_check = checks.memory
-        results.concat scheduled(scheduler, "memory", mem_check.every, mem_check.tags) { Memory.check_memory(mem_check) }
+        results.concat scheduled(scheduler, "memory", mem_check.every, mem_check.schedule, mem_check.tags) { Memory.check_memory(mem_check) }
       end
 
       checks.filesystems.each do |name, fs_check|
-        results.concat scheduled(scheduler, "filesystem:#{name}", fs_check.every, fs_check.tags) {
+        results.concat scheduled(scheduler, "filesystem:#{name}", fs_check.every, fs_check.schedule, fs_check.tags) {
           Filesystem.check_filesystem(name, fs_check, config.defaults.cycle)
         }
       end
 
       checks.network_interfaces.each do |name, iface_check|
-        results.concat scheduled(scheduler, "interface:#{name}", iface_check.every, iface_check.tags, iface_check.policy) {
+        results.concat scheduled(scheduler, "interface:#{name}", iface_check.every, iface_check.schedule, iface_check.tags, iface_check.policy) {
           Network::Interface.check_iface(name, iface_check)
         }
       end
 
       checks.network_connections.each do |name, conn_check|
-        results.concat scheduled(scheduler, "connection:#{name}", conn_check.every, conn_check.tags, conn_check.policy) {
+        results.concat scheduled(scheduler, "connection:#{name}", conn_check.every, conn_check.schedule, conn_check.tags, conn_check.policy) {
           Network::Connection.check_connection(name, conn_check, config.defaults.cycle - 1)
         }
       end
 
       checks.network_bandwidths.each do |name, bw_check|
-        results.concat scheduled(scheduler, "bandwidth:#{name}", bw_check.every, bw_check.tags, bw_check.policy) {
+        results.concat scheduled(scheduler, "bandwidth:#{name}", bw_check.every, bw_check.schedule, bw_check.tags, bw_check.policy) {
           Network::Bandwidth.check_bandwidth(name, bw_check, config.defaults.cycle - 1)
         }
       end
 
       checks.processes.each do |name, proc_check|
         # The process check sets policies itself: existence vs. each resource rule.
-        results.concat scheduled(scheduler, "process:#{name}", proc_check.every, proc_check.tags) {
+        results.concat scheduled(scheduler, "process:#{name}", proc_check.every, proc_check.schedule, proc_check.tags) {
           ProcessChecker.check_process(name, proc_check, config.defaults.cycle)
         }
       end
 
       checks.files.each do |name, file_check|
-        results.concat scheduled(scheduler, "file:#{name}", file_check.every, file_check.tags) {
+        results.concat scheduled(scheduler, "file:#{name}", file_check.every, file_check.schedule, file_check.tags) {
           FileChecker.check_file(name, file_check)
         }
       end
 
       checks.programs.each do |name, prog_check|
-        results.concat scheduled(scheduler, "program:#{name}", prog_check.every, prog_check.tags) {
+        results.concat scheduled(scheduler, "program:#{name}", prog_check.every, prog_check.schedule, prog_check.tags) {
           ProgramChecker.check_program(name, prog_check, config.defaults.cycle)
         }
       end
@@ -159,8 +180,14 @@ module Jane
     # Runs one check (through the scheduler when there is one) and stamps its
     # results with the check's tags. `policy` is only for checks that produce a
     # single result; checks with several results set their policies themselves.
-    private def self.scheduled(scheduler : Scheduler?, key : String, every : Int32, tags : Array(String),
+    private def self.scheduled(scheduler : Scheduler?, key : String, every : Int32, schedule : Schedule, tags : Array(String),
                                policy : Policy? = nil, &block : -> Array(Check)) : Array(Check)
+      # Outside its `schedule` windows (daemon only) a check doesn't run; it
+      # is reported as "unmonitored" instead. `jane -s` runs everything.
+      if scheduler && !schedule.active?(now = Time.local)
+        return idle_results(scheduler, key, schedule, tags, now)
+      end
+
       run = -> {
         results = block.call
         results.each do |c|
@@ -170,6 +197,33 @@ module Jane
         results
       }
       scheduler ? scheduler.run(key, every) { run.call } : run.call
+    end
+
+    # What an out-of-schedule check reports: its last results (same names, so
+    # HQ updates the same rows) marked unmonitored, or a single row if it has
+    # not run yet.
+    private def self.idle_results(scheduler : Scheduler, key : String, schedule : Schedule,
+                                  tags : Array(String), now : Time) : Array(Check)
+      message = "Not monitored: outside schedule (#{schedule.describe})"
+      if opens = schedule.next_start(now)
+        message += "; next run #{opens.to_s("%a %H:%M")}"
+      end
+      if last = scheduler.last(key)
+        last.map(&.unmonitored(message))
+      else
+        [Check.new(idle_name(key), :unmonitored, "-", "schedule", message, tags.dup)]
+      end
+    end
+
+    # Result name for a check that hasn't run yet, in the style the checks use
+    # ("Process sshd", "Filesystem root").
+    private def self.idle_name(key : String) : String
+      type, _, name = key.partition(':')
+      case type
+      when "cpu"    then "CPU Usage"
+      when "memory" then "Memory Usage"
+      else               "#{type.capitalize} #{name}"
+      end
     end
 
     # Collapses newlines and splits a string into chunks of at most `width`

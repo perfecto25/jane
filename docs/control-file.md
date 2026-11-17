@@ -16,6 +16,8 @@ Most existing monitrc check blocks parse unchanged. Anything Jane can't act on y
 set cycle 10
 set log syslog level info
 set hq hq.example.com port 25900
+set metrics on 
+set top_procs on
 set mailserver smtp.example.com port 25
 set alert ops@example.com cc oncall@example.com
 include /etc/jane/conf.d/*.conf
@@ -99,7 +101,7 @@ Until then the result is shown as `ok` with the count in its message, e.g. `(1 o
 
 Cycles count evaluations of the check, so a check with `every 15 cycles` and `for 2 cycles` needs 2 failed runs, which is 30 daemon cycles.
 
-`jane -s` runs every check once and shows the raw result. It ignores `every` and cycle windows, and runs no actions.
+`jane -s` runs every check once and shows the raw result. It ignores `every`, `schedule` and cycle windows, and runs no actions.
 
 ### Service options
 
@@ -107,9 +109,51 @@ Cycles count evaluations of the check, so a check with `every 15 cycles` and `fo
 |---|---|
 | `group <name>[, <name>]` or `tag ...` | Tags, used by `jane monitor` / `jane unmonitor` and sent to HQ |
 | `every N cycles` | Run the check on the first cycle and then every Nth cycle. In between, its last result is reused. |
+| `schedule <days> <start>-<end>` | Only run the check inside this time window. Repeat the line for more windows. See [Schedules](#schedules). |
 | `depends on <service>` | Dependency on another service |
 | `start program = "<cmd>"`, `stop program = "<cmd>"` | Commands used by the `start`, `stop` and `restart` actions |
 | `with timeout N seconds` | `check program` only: kill the program after N seconds (default: the daemon cycle) |
+
+### Schedules
+
+By default a check runs every cycle, all day. Add one or more `schedule` lines to limit it to certain days and hours:
+
+```
+check process sshd matching "/usr/sbin/sshd"
+    tag process
+    schedule mon-tue 08:00-16:00
+    schedule thu-fri 00:00-15:00
+```
+
+The check runs while the host's **local time** is inside any one of its schedule lines, and is skipped otherwise. With no `schedule` line it always runs.
+
+**Days:** `mon tue wed thu fri sat sun` (full names such as `monday` also work). Use a range (`mon-fri`), a comma-separated list (`sat,sun`, `mon,wed,fri`), or both (`mon-tue,fri`). Days are Monday-first.
+
+**Times:** `<start>-<end>` in 24-hour time with minutes (`08:00-16:00`, `9:30-17:15`; `24:00` is allowed as an end) or 12-hour time with `am`/`pm` (`8am-4pm`, `9:30am-5pm`). A bare hour such as `6-7` is rejected as ambiguous, so write `06:00-07:00` or `6am-7am`. 24-hour time is recommended: `12am` is midnight and `12pm` is noon. The end is exclusive, so a check on `08:00-16:00` last runs at 15:59.
+
+A day range applies the time window to **each** day: `mon-tue 08:00-16:00` means Monday 08:00-16:00 and Tuesday 08:00-16:00, not Monday 08:00 through Tuesday 16:00.
+
+**Validation.** Jane refuses to load a control file (`jane -t` reports it too) when a schedule line:
+
+- has a day range that runs backwards (`fri-mon`; windows can't wrap past Sunday, so write `fri,sat,sun,mon` instead),
+- has a start time at or after its end time (windows can't run past midnight: split `22:00-02:00` into `22:00-24:00` and `00:00-02:00` on the right days),
+- has a bare hour with no minutes or `am`/`pm` (`6-7`),
+- names an unknown day, an invalid time, or lists the same day twice in one line, or
+- **overlaps** another schedule line of the same check, meaning they share a day and their times intersect. The error names both lines and the shared days:
+
+```
+jane.conf:5:5: schedule 'tue-thu 12am-5pm' overlaps schedule 'mon-wed 3am-5pm' (line 4) on tue, wed; schedules of one check must not overlap
+```
+
+Windows that touch (`08:00-12:00` and `12:00-16:00` on the same days) don't overlap.
+
+Notes:
+
+- Outside its windows the check does not run. Jane reports it as **unmonitored** instead of dropping it: HQ still receives the check, with `status` `"unmonitored"`, the same name as its last results, `current` `"-"`, and a message such as `Not monitored: outside schedule (mon 6pm-7pm); next run Mon 18:00`. Nothing about it can alert while it is outside its windows, and its cycle history is kept as it was. A check that has never run (the agent started outside the window) is reported once under a default name such as `Process sshd`.
+- This is separate from `jane unmonitor`, which works by tag and is stored in `state.json`. Schedules never touch `state.json`, and a check whose tag is unmonitored by hand is left out entirely, schedule or not.
+- `schedule` works together with `every N cycles`. The check must be inside a window and due.
+- It applies only in daemon mode. `jane -s` runs every check regardless.
+- Times use the host's time zone (set `TZ` for the daemon to change it).
 
 ## Check types and supported tests
 
@@ -267,6 +311,8 @@ The result shows how many lines matched, with the last matching line as the mess
 | `set cycle <seconds>` | Seconds between cycles (default 10). Monit's `set daemon <seconds>` is still accepted, with a warning to use `set cycle`. |
 | `set log syslog [level <level>]` / `set log <file> [level <level>]` | Log destination and level |
 | `set hq <host> [port <n>]` | Send results to Jane HQ (default port 80) |
+| `set metrics on\|off` | Send host metrics to HQ (default `on`) |
+| `set top_procs on\|off` | Add the top 30 processes (memory, CPU, disk I/O, with command line, run time and owner) to the metrics sent to HQ (default `off`). See [Top processes](daemon.md#top-processes). |
 | `set mailserver <host> [port <n>]` | SMTP server for alert emails (default port 25) |
 | `set alert <email> [cc <email>]` | Alert email recipient and cc (a second `set alert` line becomes the cc) |
 | `include <glob>` | Parses the matching files in sorted order, as if their text were pasted at this point. Relative paths are relative to the including file. |

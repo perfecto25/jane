@@ -52,7 +52,10 @@ module Jane
       all_checks = Monitor.perform_checks(config, scheduler)
       unmonitored_tags = State.unmonitored_tags(config_path)
       monitored = all_checks.reject { |c| c.tags.any? { |t| unmonitored_tags.includes?(t) } }
-      Monitor.collapse_levels(engine.process(monitored))
+      # Checks outside their `schedule` come back as "unmonitored" results.
+      # They skip the engine (no history, no actions) but are still reported.
+      idle, active = monitored.partition(&.unmonitored?)
+      Monitor.collapse_levels(engine.process(active)) + Monitor.collapse_levels(idle)
     end
 
     # HQ receives the raw text of the control file.
@@ -69,12 +72,15 @@ module Jane
           unmonitored_tags = State.unmonitored_tags(config_path)
           config_json = config_payload(config_path)
 
-          results = {
-            "checks" => filtered_checks,
-            "metrics" => Info.get_metrics,
-            "unmonitored" => unmonitored_tags,
-            "config" => config_json,
-          }
+          results = {} of String => Array(Jane::Monitor::Check) | Jane::Info::Metrics | Array(String) | JSON::Any
+          results["checks"] = filtered_checks
+          if config.metrics
+            metrics = Info.get_metrics(top_procs: config.top_procs)
+            logger.debug("Metrics sent to HQ: #{metrics.to_json}") if logger.debug?
+            results["metrics"] = metrics
+          end
+          results["unmonitored"] = unmonitored_tags
+          results["config"] = config_json
 
           data = serialize_results(results, logger)
           #logger.info(data.to_s)
@@ -112,7 +118,6 @@ module Jane
       #results : Array(SystemMonitor::Check)) : Bytes
       #
       data = results.to_json
-      logger.debug(data.to_s)
 
       # data = results.map do |r|
       #   {

@@ -6,6 +6,10 @@ private def parse(src : String) : Jane::Conf::Parser
   Jane::Conf::Parser.parse_string(src, "test.conf")
 end
 
+private def schedule_of(body : String) : Jane::Schedule
+  build("check process p matching \"p\"\n#{body}")[0].check.processes["p"].schedule
+end
+
 private def build(src : String) : Tuple(Jane::Config, Array(String))
   parser = parse(src)
   builder = Jane::Conf::Builder.new(parser.document, parser.warnings)
@@ -261,6 +265,69 @@ describe Jane::Conf::Builder do
     {hq.host, hq.port, hq.enabled}.should eq({"hq.example.com", 25900, true})
     email = config.alert.not_nil!.email.not_nil!
     {email.smtp_server, email.smtp_port, email.send_to, email.send_cc}.should eq({"smtp.example.com", 2525, "ops@example.com", "oncall@example.com"})
+  end
+
+  describe "schedule" do
+    it "takes several stanzas, in 24-hour or 12-hour time" do
+      s = schedule_of("    schedule mon-tue 8am-4pm\n    schedule thu-fri 12am-3pm\n    schedule sat,sun 09:30-17:00")
+      s.windows.map { |w| {w.days, w.start_min, w.end_min} }.should eq([
+        {[0, 1], 480, 960}, {[3, 4], 0, 900}, {[5, 6], 570, 1020},
+      ])
+    end
+
+    it "is active only inside a window, end exclusive" do
+      s = schedule_of("    schedule mon-tue 08:00-16:00\n    schedule thu-fri 00:00-15:00")
+      mon = Time.local(2026, 11, 16, 8, 0)  # a Monday
+      s.active?(mon).should be_true
+      s.active?(mon + 7.hours + 59.minutes).should be_true
+      s.active?(mon + 8.hours).should be_false             # 16:00 is the end
+      s.active?(mon - 1.minute).should be_false
+      s.active?(mon + 2.days).should be_false              # Wednesday
+      s.active?(mon + 3.days + 1.hour).should be_true      # Thursday 09:00
+      schedule_of("").active?(mon + 2.days).should be_true # no stanzas = always
+    end
+
+    it "accepts 24:00 as an end and adjacent windows" do
+      s = schedule_of("    schedule mon 12:00-24:00\n    schedule mon 00:00-12:00")
+      s.active?(Time.local(2026, 11, 16, 23, 59)).should be_true
+    end
+
+    it "rejects overlapping stanzas and names both" do
+      ex = expect_raises(Jane::Conf::ParseError, /overlaps schedule 'mon-wed 3am-5pm' \(line 2\) on tue, wed/) do
+        schedule_of("    schedule mon-wed 3am-5pm\n    schedule tue-thu 12am-5pm")
+      end
+      ex.pos.line.should eq 3
+    end
+
+    it "does not call different days or disjoint times an overlap" do
+      schedule_of("    schedule mon-wed 08:00-12:00\n    schedule mon-wed 12:00-16:00\n    schedule thu 08:00-16:00").windows.size.should eq 3
+    end
+
+    it "rejects illogical stanzas" do
+      expect_raises(Jane::Conf::ParseError, /runs backwards/) { schedule_of("    schedule fri-mon 8am-4pm") }
+      expect_raises(Jane::Conf::ParseError, /start is after the end/) { schedule_of("    schedule mon 16:00-08:00") }
+      expect_raises(Jane::Conf::ParseError, /same/) { schedule_of("    schedule mon 08:00-08:00") }
+      expect_raises(Jane::Conf::ParseError, /not a day/) { schedule_of("    schedule funday 08:00-09:00") }
+      expect_raises(Jane::Conf::ParseError, /hour must be 0-23/) { schedule_of("    schedule mon 08:00-25:00") }
+      expect_raises(Jane::Conf::ParseError, /'6' is ambiguous \(am or pm\?\): write 06:00 for 24-hour time, or 6am \/ 6pm/) { schedule_of("    schedule mon 6-7") }
+      expect_raises(Jane::Conf::ParseError, /ambiguous/) { schedule_of("    schedule mon 6am-7") }
+      expect_raises(Jane::Conf::ParseError, /not a time range/) { schedule_of("    schedule mon 8am") }
+      expect_raises(Jane::Conf::ParseError, /listed twice/) { schedule_of("    schedule mon-wed,tue 08:00-09:00") }
+    end
+  end
+
+  it "defaults set metrics to on and accepts on/off" do
+    build("set cycle 5")[0].metrics.should be_true
+    build("set metrics on")[0].metrics.should be_true
+    build("set metrics off")[0].metrics.should be_false
+    expect_raises(Jane::Conf::ParseError) { build("set metrics maybe") }
+  end
+
+  it "defaults set top_procs to off and accepts on/off" do
+    build("set cycle 5")[0].top_procs.should be_false
+    build("set top_procs on")[0].top_procs.should be_true
+    build("set top_procs off")[0].top_procs.should be_false
+    expect_raises(Jane::Conf::ParseError) { build("set top_procs 30") }
   end
 
   it "warns about what the engine can't do yet instead of dropping it silently" do
