@@ -56,7 +56,8 @@ Host metrics are sent in every HQ cycle unless you turn them off with `set metri
   "cpu_model": "...", "cpu_cores": 6, "cpu_usage": "12.50%", "load_avg": "0.52, 0.40, 0.35",
   "total_memory": "31.20 GB", "used_memory": "9.80 GB", "free_memory": "21.40 GB",
   "memory_usage": "31.41%", "jane_version": "0.1.0",
-  "top_procs": { /* only with `set top_procs on`, see below */ }
+  "top_procs": { /* only with `set top_procs on`, see below */ },
+  "interfaces": [ /* network interface counters, see below */ ]
 }
 ```
 
@@ -104,6 +105,23 @@ Notes:
 - Rates and `cpu_pct` need two samples. On the first cycle Jane waits 100 ms for a second one; after that it compares with the previous cycle.
 - Per-process network usage is not reported: Linux keeps no per-process packet counters in `/proc`.
 - `cmdline` is sent exactly as the process was started, so secrets passed as arguments (tokens, passwords) go to HQ. Keep that in mind before enabling `top_procs` on hosts that run such processes.
+
+### Network interfaces
+
+`metrics.interfaces` lists every network interface except `lo`, read from `/sys/class/net`, with the kernel's raw counters:
+
+```json
+{
+  "name": "eth0", "operstate": "up", "mtu": 1500, "speed_mbps": 1000,
+  "rx_bytes": 1530524843, "tx_bytes": 270610394,
+  "rx_packets": 1379948, "tx_packets": 707059, "rx_multicast": 0,
+  "rx_errors": 0, "tx_errors": 0, "rx_dropped": 2844, "tx_dropped": 7
+}
+```
+
+- The counters grow from boot and are sent as is; HQ turns the difference between two reports into per-second rates. A counter that goes down (reboot, driver reload) gives no rate for that report.
+- `speed_mbps` is omitted for virtual links and for links that are down.
+- At most 64 interfaces are sent. On hosts with more (many containers), physical NICs are kept first.
 
 ### Debug logging
 

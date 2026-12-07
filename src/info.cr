@@ -51,10 +51,13 @@ module Jane
       # Only present with `set top_procs on`.
       @[JSON::Field(emit_null: false)]
       property top_procs : TopProcs::Result?
+      # Raw counters per network interface (loopback excluded); HQ derives rates.
+      @[JSON::Field(emit_null: false)]
+      property interfaces : Array(Network::Stats::Iface)?
       def initialize(
         @hostname, @os, @kernel, @uptime, @cpu_model, @cpu_cores, @cpu_usage,
         @load_avg, @total_memory, @used_memory, @free_memory, @memory_usage, @jane_version,
-        @top_procs = nil
+        @top_procs = nil, @interfaces = nil
         )
       end
     end
@@ -79,7 +82,8 @@ module Jane
         free_memory: format_bytes(mem_info[:available].as(Int64)),
         memory_usage: "%.2f%%" % mem_info[:usage_pct].as(Float64),
         jane_version: Jane::VERSION,
-        top_procs: top_procs ? TopProcs.collect : nil
+        top_procs: top_procs ? TopProcs.collect : nil,
+        interfaces: Network::Stats.collect
       )
     end
 

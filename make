@@ -1,0 +1,1 @@
+crystal build src/jane.cr -o bin/jane 

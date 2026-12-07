@@ -86,6 +86,82 @@ module Jane
     end # Interface
 
     # ----------------------------------------------------------------
+    # Network::Stats — per-interface counters for the metrics sent to HQ
+    # ----------------------------------------------------------------
+    # The agent sends the kernel's raw, ever-growing counters; HQ turns the
+    # difference between two reports into per-second rates. Keeping the agent
+    # stateless means a restart loses nothing, and a reboot (counters back to
+    # zero) is easy for HQ to detect.
+    module Stats
+      extend self
+
+      # Hosts with many containers have hundreds of veth/cali interfaces;
+      # beyond this many, physical NICs are kept first.
+      LIMIT = 64
+
+      struct Iface
+        include JSON::Serializable
+        property name : String
+        property operstate : String # "up", "down", "unknown", ...
+        property mtu : Int32
+        # Link speed in Mbit/s; absent for virtual links and links that are down.
+        @[JSON::Field(emit_null: false)]
+        property speed_mbps : Int32?
+        property rx_bytes : Int64
+        property tx_bytes : Int64
+        property rx_packets : Int64
+        property tx_packets : Int64
+        property rx_multicast : Int64
+        property rx_errors : Int64
+        property tx_errors : Int64
+        property rx_dropped : Int64
+        property tx_dropped : Int64
+
+        def initialize(@name, @operstate, @mtu, @speed_mbps, @rx_bytes, @tx_bytes, @rx_packets, @tx_packets,
+                       @rx_multicast, @rx_errors, @tx_errors, @rx_dropped, @tx_dropped)
+        end
+      end
+
+      # Every interface except loopback, read from /sys/class/net.
+      def collect(root : String = "/sys/class/net") : Array(Iface)
+        return [] of Iface unless Dir.exists?(root)
+        names = Dir.children(root).reject { |n| n == "lo" }
+        # Physical devices have a `device` link; list them first so the cap
+        # drops virtual interfaces before real ones.
+        names = names.sort_by { |n| {File.exists?(File.join(root, n, "device")) ? 0 : 1, n} }.first(LIMIT)
+        names.compact_map { |n| read(root, n) }.sort_by(&.name)
+      end
+
+      private def read(root : String, name : String) : Iface?
+        dir = File.join(root, name)
+        stats = File.join(dir, "statistics")
+        return nil unless Dir.exists?(stats)
+        c = ->(f : String) { read_i64(File.join(stats, f)) || 0_i64 }
+        speed = read_i64(File.join(dir, "speed")).try { |s| s > 0 ? s.to_i32 : nil }
+        Iface.new(
+          name: name,
+          operstate: (File.read(File.join(dir, "operstate")).strip.downcase rescue "unknown"),
+          mtu: (read_i64(File.join(dir, "mtu")) || 0_i64).to_i32,
+          speed_mbps: speed,
+          rx_bytes: c.call("rx_bytes"), tx_bytes: c.call("tx_bytes"),
+          rx_packets: c.call("rx_packets"), tx_packets: c.call("tx_packets"),
+          rx_multicast: c.call("multicast"),
+          rx_errors: c.call("rx_errors"), tx_errors: c.call("tx_errors"),
+          rx_dropped: c.call("rx_dropped"), tx_dropped: c.call("tx_dropped"),
+        )
+      rescue
+        nil
+      end
+
+      # `speed` raises EINVAL on links that are down, hence the rescue.
+      private def read_i64(path : String) : Int64?
+        File.read(path).strip.to_i64?
+      rescue
+        nil
+      end
+    end # Stats
+
+    # ----------------------------------------------------------------
     # Network::Connection — checks if a host/port is reachable
     # Covers both remote hosts and local service ports (e.g. postfix)
     # ----------------------------------------------------------------
