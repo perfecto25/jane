@@ -33,6 +33,20 @@ For installation and usage, see DOCS
 - ability to send alerts from agent via smtp host (done)
 - add Slack alert functionality
 
+- alert on offline alert on back online
+- separate metrics db
+- add threshold prediction to metrics
+- add UDP transport option all events 
+- multiple actions on alert ie
+
+if memory usage > 80, 85, 90, 95 % then alert, send_top(memory)
+
+  built-in jane alert functions, 
+ - send_top - sends to 25 procs using most mem, 
+ - send_audit - shows all user actions for this time frame (later phase)
+
+
+
 
 ## Contributing
 
