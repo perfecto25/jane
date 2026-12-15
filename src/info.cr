@@ -54,10 +54,13 @@ module Jane
       # Raw counters per network interface (loopback excluded); HQ derives rates.
       @[JSON::Field(emit_null: false)]
       property interfaces : Array(Network::Stats::Iface)?
+      # Kernel counters and gauges (interrupts, paging, disk I/O, TCP/UDP/ICMP, ...).
+      @[JSON::Field(emit_null: false)]
+      property system : SysStats::Result?
       def initialize(
         @hostname, @os, @kernel, @uptime, @cpu_model, @cpu_cores, @cpu_usage,
         @load_avg, @total_memory, @used_memory, @free_memory, @memory_usage, @jane_version,
-        @top_procs = nil, @interfaces = nil
+        @top_procs = nil, @interfaces = nil, @system = nil
         )
       end
     end
@@ -83,7 +86,8 @@ module Jane
         memory_usage: "%.2f%%" % mem_info[:usage_pct].as(Float64),
         jane_version: Jane::VERSION,
         top_procs: top_procs ? TopProcs.collect : nil,
-        interfaces: Network::Stats.collect
+        interfaces: Network::Stats.collect,
+        system: SysStats.collect
       )
     end
 

@@ -1,0 +1,17 @@
+[Unit]
+Description=Jane monitoring agent
+Documentation=https://github.com/mreider/jane
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/jane/jane.conf
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/jane -t -c /etc/jane/jane.conf
+ExecStart=/usr/bin/jane -d -c /etc/jane/jane.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

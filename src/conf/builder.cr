@@ -29,6 +29,7 @@ module Jane
         @cycle = 10
         @log = LogConfig.new("syslog", nil, "info")
         @hq = nil.as(HQConfig?)
+        @transport = "tcp"
         @metrics = true
         @top_procs = false
         @mail_server = nil.as(Setting?)
@@ -59,6 +60,7 @@ module Jane
 
         checks = CheckConfig.new(@cpu, @memory, @filesystems, @interfaces, @connections, @bandwidths, @processes, @files, @programs)
         defaults = DefaultsConfig.new(cycle: @cycle)
+        @hq.try(&.transport = @transport)
         Config.new(@log, checks, defaults, @hq, build_alert, @metrics, @top_procs)
       end
 
@@ -82,6 +84,8 @@ module Jane
                  end
         when "hq"
           @hq = HQConfig.new(s.value, (s.args["port"]? || "80").to_i32, true)
+        when "transport"
+          @transport = s.value
         when "metrics"
           @metrics = s.value == "on"
         when "top_procs"

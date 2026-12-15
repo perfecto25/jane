@@ -27,6 +27,18 @@ Checks show whether configured thresholds are over the limit and issue alerts
 For installation and usage, see DOCS
 
 
+## Install
+
+Each tagged release (`v*`) on GitHub has, for x86_64 (`amd64`) and aarch64 (`arm64`):
+
+- `jane_<version>_<arch>.deb` and `jane-<version>-1.<arch>.rpm` packages
+- `jane-linux-<arch>`, the bare binary
+- `SHA256SUMS`
+
+The packages install `/usr/bin/jane` and the `jane.service` systemd unit, and create `/etc/jane`. If `/etc/jane/jane.conf` does not exist, it is generated with `jane --generate`; an existing file is never overwritten. The service is not started automatically. Edit the config (set `hq`, or `mailserver` and `alert`), then run `systemctl enable --now jane`.
+
+The workflow is [.github/workflows/release.yml](.github/workflows/release.yml); packaging files are in [packaging/](packaging/). Push a tag such as `v0.1.3` (matching `shard.yml`) to run it.
+
 ## Roadmap
 
 - add additional utils (network, process) (done)
@@ -36,7 +48,6 @@ For installation and usage, see DOCS
 - alert on offline alert on back online
 - separate metrics db
 - add threshold prediction to metrics
-- add UDP transport option all events 
 - multiple actions on alert ie
 
 if memory usage > 80, 85, 90, 95 % then alert, send_top(memory)

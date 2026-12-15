@@ -311,6 +311,7 @@ The result shows how many lines matched, with the last matching line as the mess
 | `set cycle <seconds>` | Seconds between cycles (default 10). Monit's `set daemon <seconds>` is still accepted, with a warning to use `set cycle`. |
 | `set log syslog [level <level>]` / `set log <file> [level <level>]` | Log destination and level |
 | `set hq <host> [port <n>]` | Send results to Jane HQ (default port 80) |
+| `set transport tcp\|udp` | Send results to HQ over TCP (default) or UDP |
 | `set metrics on\|off` | Send host metrics to HQ (default `on`) |
 | `set top_procs on\|off` | Add the top 30 processes (memory, CPU, disk I/O, with command line, run time and owner) to the metrics sent to HQ (default `off`). See [Top processes](daemon.md#top-processes). |
 | `set mailserver <host> [port <n>]` | SMTP server for alert emails (default port 25) |

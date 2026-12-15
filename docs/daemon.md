@@ -23,7 +23,7 @@ If a cycle raises an error, the error is logged (`Error in daemon loop` / `Error
 
 ## HQ mode
 
-Uses the host and port from `set hq <host> [port <n>]` (default port 80).
+Uses the host and port from `set hq <host> [port <n>]` (default port 80). The transport is chosen with `set transport tcp|udp` (default `tcp`).
 
 Every cycle Jane builds this payload:
 
@@ -37,6 +37,17 @@ Every cycle Jane builds this payload:
 ```
 
 **Wire format:** the payload is serialized to a JSON string. That string is then encoded as a single **msgpack string** and written to a fresh TCP connection to `host:port`, which is then closed. Each cycle uses one connection and one message, with no length prefix. The connect timeout is `cycle` seconds. HQ should read until EOF, msgpack-decode the string, and JSON-parse it.
+
+### Transport
+
+| | `set transport tcp` (default) | `set transport udp` |
+|---|---|---|
+| Delivery | A fresh TCP connection per cycle, closed after the write. Message end is marked by EOF. | One UDP datagram per cycle. Message end is the datagram end. |
+| HQ listener | TCP on `port` | UDP on `port`. If HQ also listens on TCP, use a separate port number for UDP. |
+| Size limit | None | 65507 bytes. A larger payload is not sent, and an error is logged. Use TCP, or turn off `set top_procs`, if you reach it. |
+| Reliability | Connection errors are logged | Fire and forget: datagrams can be lost or reordered with no error. |
+
+Both transports carry the same msgpack-encoded payload. The `Sent N checks to server` log line is written after the send call, so with UDP it does not confirm that HQ received the data.
 
 Notes:
 
@@ -57,11 +68,43 @@ Host metrics are sent in every HQ cycle unless you turn them off with `set metri
   "total_memory": "31.20 GB", "used_memory": "9.80 GB", "free_memory": "21.40 GB",
   "memory_usage": "31.41%", "jane_version": "0.1.0",
   "top_procs": { /* only with `set top_procs on`, see below */ },
-  "interfaces": [ /* network interface counters, see below */ ]
+  "interfaces": [ /* network interface counters, see below */ ],
+  "system": { "counters": { /* ... */ }, "gauges": { /* ... */ } }  /* see "System metrics" below */
 }
 ```
 
 Values such as `cpu_usage` and the memory sizes are formatted strings, not numbers.
+
+### What is collected
+
+All values are read from `/proc` and `/sys` on the host. Only Linux is supported.
+
+| Group | Field | Meaning | Source |
+|---|---|---|---|
+| Host | `hostname` | Host name | `/proc/sys/kernel/hostname` |
+| | `os` | OS name and version (`PRETTY_NAME`, or `Linux` if unknown) | `/etc/os-release` |
+| | `kernel` | Kernel release | `/proc/sys/kernel/osrelease` |
+| | `uptime` | Time since boot, as `<d>d <h>h <m>m` | `/proc/uptime` |
+| | `jane_version` | Version of the agent | build |
+| CPU | `cpu_model` | CPU model name | `/proc/cpuinfo` |
+| | `cpu_cores` | Number of logical CPUs | `/proc/cpuinfo` |
+| | `cpu_usage` | Busy share of all cores, in percent, e.g. `12.50%`. Sampled over 100 ms each cycle (everything but idle counts as busy). | `/proc/stat` |
+| | `load_avg` | 1, 5 and 15 minute load averages, e.g. `0.52, 0.40, 0.35` | `/proc/loadavg` |
+| Memory | `total_memory` | Installed RAM | `/proc/meminfo` |
+| | `used_memory` | `total - available` | `/proc/meminfo` |
+| | `free_memory` | Memory available to programs without swapping (`MemAvailable`; `MemFree + Buffers + Cached` on kernels without it). This is not `MemFree`. | `/proc/meminfo` |
+| | `memory_usage` | `used_memory` as a percentage of `total_memory` | `/proc/meminfo` |
+| Network | `interfaces` | Raw counters for each interface except `lo`. See [Network interfaces](#network-interfaces). | `/sys/class/net` |
+| Processes | `top_procs` | Busiest processes. Only with `set top_procs on`. See [Top processes](#top-processes). | `/proc/<pid>` |
+| System | `system` | Kernel counters and gauges: interrupts, paging, disk I/O, TCP/UDP/ICMP, file descriptors, OOM kills, clock, temperatures. See [System metrics](#system-metrics). | `/proc`, `/sys`, `adjtimex` |
+
+Not part of `metrics`:
+
+- Filesystem, process, file, program and host check results are sent under `checks`, not `metrics`.
+- Swap is shown by `jane -i` but is not in `metrics`. Use a `swap usage` rule to report it as a check.
+- Per-check measurements (for example the `current` value of a rule) are in each check object.
+
+Memory sizes are formatted with binary units (1 KB = 1024 bytes) and two decimals, e.g. `31.20 GB`.
 
 ### Top processes
 
@@ -105,6 +148,52 @@ Notes:
 - Rates and `cpu_pct` need two samples. On the first cycle Jane waits 100 ms for a second one; after that it compares with the previous cycle.
 - Per-process network usage is not reported: Linux keeps no per-process packet counters in `/proc`.
 - `cmdline` is sent exactly as the process was started, so secrets passed as arguments (tokens, passwords) go to HQ. Keep that in mind before enabling `top_procs` on hosts that run such processes.
+
+### System metrics
+
+`metrics.system` holds two flat maps of `name -> number`:
+
+- `counters`: kernel counters that only ever grow. HQ turns the difference between two reports into a per-second rate; a counter that goes down (reboot) gives no rate for that report.
+- `gauges`: values that go up and down. HQ keeps the average and peak per interval.
+
+Names are `<group>.<field>`. A source that is missing on a host (no sensors, no chrony) is left out; it is never an error.
+
+| Name | Type | Meaning | Source |
+|---|---|---|---|
+| `cpu.interrupts` | counter | Interrupts handled (all CPUs) | `/proc/stat` `intr` |
+| `cpu.context_switches` | counter | Context switches | `/proc/stat` `ctxt` |
+| `vm.pgpgin`, `vm.pgpgout` | counter | Paging I/O: KB paged in from / out to disk | `/proc/vmstat` |
+| `vm.pswpin`, `vm.pswpout` | counter | Swap I/O: pages swapped in / out | `/proc/vmstat` |
+| `vm.pgfault`, `vm.pgmajfault` | counter | Page faults (all / major, which needed disk) | `/proc/vmstat` |
+| `vm.oom_kill` | counter | Processes killed by the kernel OOM killer (kernel 4.13+) | `/proc/vmstat` |
+| `disk.<dev>.reads`, `.writes` | counter | Completed read / write operations | `/proc/diskstats` |
+| `disk.<dev>.read_bytes`, `.write_bytes` | counter | Bytes read / written | `/proc/diskstats` |
+| `disk.<dev>.io_ms` | counter | Milliseconds the device was busy | `/proc/diskstats` |
+| `tcp.active_opens`, `tcp.passive_opens` | counter | Outgoing / incoming connections opened | `/proc/net/snmp` |
+| `tcp.in_segs`, `tcp.out_segs`, `tcp.retrans_segs` | counter | Segments received / sent / retransmitted | `/proc/net/snmp` |
+| `tcp.in_errs`, `tcp.in_csum_errors`, `tcp.out_rsts`, `tcp.estab_resets` | counter | Bad segments, checksum errors, resets sent, resets of established connections | `/proc/net/snmp` |
+| `tcp.attempt_fails`, `tcp.listen_overflows`, `tcp.listen_drops`, `tcp.syn_retrans`, `tcp.timeouts` | counter | Handshake problems: failed attempts, full accept/SYN queues, SYN retransmits, timeouts | `/proc/net/snmp`, `/proc/net/netstat` |
+| `tcp.ofo_queue`, `tcp.ofo_drop`, `tcp.ofo_merge` | counter | Out-of-order queue: segments queued / dropped / merged | `/proc/net/netstat` |
+| `tcp.curr_estab` | gauge | Established connections | `/proc/net/snmp` |
+| `udp.in_datagrams`, `udp.out_datagrams` | counter | Datagrams received / sent | `/proc/net/snmp` |
+| `udp.in_errors`, `udp.no_ports`, `udp.rcvbuf_errors`, `udp.sndbuf_errors`, `udp.in_csum_errors` | counter | Receive errors, no listener on the port, socket buffer overflows, checksum errors | `/proc/net/snmp` |
+| `icmp.in_msgs`, `icmp.out_msgs` | counter | ICMP messages received / sent | `/proc/net/snmp` |
+| `icmp.in_errors`, `icmp.out_errors`, `icmp.in_csum_errors`, `icmp.in_dest_unreachs`, `icmp.out_dest_unreachs` | counter | ICMP errors and destination-unreachable messages | `/proc/net/snmp` |
+| `fd.open`, `fd.max` | gauge | Open file descriptors, system-wide, and the limit (`fd.max` is left out when unlimited) | `/proc/sys/fs/file-nr` |
+| `clock.synced` | gauge | `1` when the kernel considers the clock synchronized, else `0` | `adjtimex` |
+| `clock.offset_us` | gauge | Clock offset from the time source in microseconds, signed. From `chronyc tracking` (last offset) when chrony runs, else the kernel's offset, which stays at 0 when nothing disciplines the clock through the kernel's offset field. | `chronyc`, `adjtimex` |
+| `clock.maxerror_us` | gauge | Kernel's estimated maximum clock error in microseconds | `adjtimex` |
+| `clock.stratum` | gauge | NTP stratum (chrony only) | `chronyc` |
+| `temp.<chip>.<label>` | gauge | Sensor temperature in °C, e.g. `temp.coretemp.Package id 0`. Two chips with the same name get a numeric suffix. Falls back to `/sys/class/thermal` when there is no hwmon sensor. | `/sys/class/hwmon` |
+
+Notes:
+
+- Network I/O and packets per interface are in `metrics.interfaces` (above), not here.
+- Only IPv4 statistics are collected.
+- `disk.<dev>` covers whole physical devices only (`sda`, `nvme0n1`, `vda`). Partitions, loop, RAM and device-mapper/md devices are left out, so the same I/O is not counted twice.
+- Temperatures outside -50..250 °C are dropped as bad sensor readings.
+- `chronyc` is run at most every 30 seconds, with a 3 second limit. Without chrony, the clock fields come from the kernel alone.
+- A full report carries roughly 60 counters and 25 gauges on a typical host. Check that it stays under the UDP limit (see [Transport](#transport)) when `top_procs` is on.
 
 ### Network interfaces
 

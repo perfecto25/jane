@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64    # x86_64
+            runner: ubuntu-latest
+          - arch: arm64    # aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: latest
+
+      - name: Install dependencies
+        run: shards install --production
+
+      - name: Build
+        run: |
+          mkdir -p dist
+          crystal build src/jane.cr --release --no-debug -o dist/jane-linux-${{ matrix.arch }}
+
+      - name: Smoke test
+        run: |
+          ./dist/jane-linux-${{ matrix.arch }} --version
+          ./dist/jane-linux-${{ matrix.arch }} --generate > /tmp/jane.conf
+          ./dist/jane-linux-${{ matrix.arch }} -t -c /tmp/jane.conf
+
+      - name: Package deb and rpm
+        env:
+          NFPM_ARCH: ${{ matrix.arch }}
+          BINARY: dist/jane-linux-${{ matrix.arch }}
+        run: |
+          export VERSION="$(shards version)"
+          curl -sSfL -o nfpm.tgz "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_$([ "${{ matrix.arch }}" = arm64 ] && echo arm64 || echo x86_64).tar.gz"
+          tar xzf nfpm.tgz nfpm
+          for fmt in deb rpm; do ./nfpm package -f packaging/nfpm.yaml -p "$fmt" -t dist/; done
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jane-${{ matrix.arch }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && ls -l
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*

@@ -175,6 +175,12 @@ module Jane
           setting = Setting.new("hq", expect_value("an HQ host after 'set hq'"), set_tok.pos)
           parse_port_arg(setting)
           @document.settings << setting
+        when "transport"
+          value = expect_value("'tcp' or 'udp' after 'set transport'")
+          unless {"tcp", "udp"}.includes?(value.downcase)
+            error("expected 'tcp' or 'udp' after 'set transport', found '#{value}'", key_tok)
+          end
+          @document.settings << Setting.new("transport", value.downcase, set_tok.pos)
         when "metrics", "top_procs"
           value = expect_value("'on' or 'off' after 'set #{key}'")
           unless {"on", "off"}.includes?(value.downcase)

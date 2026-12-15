@@ -1,0 +1,26 @@
+name: jane
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: mreider <mike.reider@gmail.com>
+description: Jane, a lightweight system and process monitoring agent.
+homepage: https://github.com/mreider/jane
+license: MIT
+contents:
+  - src: ${BINARY}
+    dst: /usr/bin/jane
+    file_info:
+      mode: 0755
+  - dst: /etc/jane
+    type: dir
+    file_info:
+      mode: 0755
+  - src: packaging/jane.service
+    dst: /lib/systemd/system/jane.service
+    file_info:
+      mode: 0644
+scripts:
+  postinstall: packaging/postinstall.sh
+  preremove: packaging/preremove.sh
