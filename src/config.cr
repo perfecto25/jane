@@ -56,8 +56,9 @@ module Jane
     property host : String | Nil
     property port : Int32 | Nil
     property enabled : Bool | Nil
+    property transport : String = "tcp" # `set transport tcp|udp`
 
-    def initialize(@host, @port, @enabled)
+    def initialize(@host, @port, @enabled, @transport = "tcp")
     end
   end
 

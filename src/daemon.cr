@@ -84,7 +84,7 @@ module Jane
 
           data = serialize_results(results, logger)
           #logger.info(data.to_s)
-          send_to_server(hq.host.not_nil!, hq.port.not_nil!, data, cycle, logger)
+          send_to_server(hq.host.not_nil!, hq.port.not_nil!, data, cycle, logger, hq.transport)
           logger.info("Sent #{filtered_checks.size} checks to server")
           sleep cycle.seconds
         rescue ex
@@ -133,9 +133,24 @@ module Jane
       data.to_msgpack
     end
 
-    private def send_to_server(host : String, port : Int32, data : Bytes, cycle : Int32, logger : Logger)
+    private def send_to_server(host : String, port : Int32, data : Bytes, cycle : Int32, logger : Logger, transport : String = "tcp")
       #logger.warn(data.to_s)
-      logger.debug("sending to #{host}, #{port}")
+      logger.debug("sending to #{host}, #{port} (#{transport})")
+
+      if transport == "udp"
+        if data.size > 65507
+          logger.error("Payload of #{data.size} bytes exceeds the UDP datagram limit (65507); not sent. Use 'set transport tcp' or turn off 'set top_procs'")
+          return
+        end
+        socket = UDPSocket.new
+        begin
+          socket.connect(host, port, connect_timeout: cycle.seconds)
+          socket.send(data)
+        ensure
+          socket.close
+        end
+        return
+      end
  
       socket = TCPSocket.new(host.not_nil!, port.not_nil!, connect_timeout: cycle.seconds).not_nil!
 
