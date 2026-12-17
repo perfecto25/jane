@@ -72,6 +72,8 @@ These subcommands temporarily silence checks by tag without editing the config. 
 | `jane monitor` | Re-monitor everything that is currently unmonitored. |
 | `jane monitor cpu,memory` | Re-monitor only the listed tags. |
 
+Either command also takes a **service name** (the name after `check <type>`) in place of a tag. `jane unmonitor <service>` unmonitors the service and every service that [depends on](control-file.md#dependencies) it; `jane monitor <service>` resumes the service and the services it depends on. A service that `then unmonitor` switched off is resumed the same way. Plain `jane monitor` resumes everything, tags and services.
+
 Notes:
 
 - The subcommand must come first. `-c FILE` can appear after it, e.g. `jane unmonitor -c /etc/jane/jane.conf`. If the argument after the subcommand starts with `-`, it is treated as a flag rather than a tag list.

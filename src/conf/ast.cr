@@ -90,6 +90,7 @@ module Jane
       property values = [] of Value
       property times : Int32 = 1            # for <times> times within <cycles> cycles / for <n> cycles
       property cycles : Int32 = 1
+      property window : Int32? = nil        # `in last 2 hours` → seconds
       property action : Action
       property recovery : Action? = nil
       property pos : Pos

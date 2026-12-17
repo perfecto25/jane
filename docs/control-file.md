@@ -85,6 +85,7 @@ Actions:
 | `alert` | The result goes into alert (email/HQ). `warn` is the same for now. |
 | `exec "<command>"` | Alerts, and runs the command through `/bin/sh`. Add `repeat every N cycles` to run it again while the rule keeps failing. |
 | `restart`, `start`, `stop` | Alerts, and runs the service's `stop program` then `start program` (restart), or just one of them. The program must be defined in the check, otherwise it's a config error. |
+| `unmonitor` | Alerts, then stops checking the service (and the services that depend on it) from the next cycle on. It stays off, across restarts, until `jane monitor <service>`. See [Dependencies](#dependencies). |
 | `else if succeeded then exec "<command>"` | Runs the command when the rule recovers. |
 
 Commands run in the background, one after another, with a 60 second timeout, and their result is logged. The `as uid` / `as gid` options are accepted but ignored: commands run as the Jane user.
@@ -110,9 +111,31 @@ Cycles count evaluations of the check, so a check with `every 15 cycles` and `fo
 | `group <name>[, <name>]` or `tag ...` | Tags, used by `jane monitor` / `jane unmonitor` and sent to HQ |
 | `every N cycles` | Run the check on the first cycle and then every Nth cycle. In between, its last result is reused. |
 | `schedule <days> <start>-<end>` | Only run the check inside this time window. Repeat the line for more windows. See [Schedules](#schedules). |
-| `depends on <service>` | Dependency on another service |
+| `schedule "<minute> <hour> <dom> <month> <dow>"` | Cron-style schedule: the hour/day/month fields are the window, the minute field is when the check runs inside it (`*/15` = every 15 minutes, independent of `set cycle`). See [Cron schedules](#schedules). |
+| `depends on <service>[, <service>]` | Dependency on other services of the file (see [Dependencies](#dependencies)). May be repeated. |
 | `start program = "<cmd>"`, `stop program = "<cmd>"` | Commands used by the `start`, `stop` and `restart` actions |
 | `with timeout N seconds` | `check program` only: kill the program after N seconds (default: the daemon cycle) |
+
+### Dependencies
+
+```
+check process db matching "postgres"
+    if not exist for 3 cycles then unmonitor
+
+check process app matching "myapp"
+    depends on db
+    if not exist then alert
+```
+
+`depends on <service>[, <service>]` names other `check` services of the same file by their name (not their type). Use several lines or a comma list. An unknown name, a service depending on itself, and a loop (`a -> b -> a`) are config errors.
+
+What it does today:
+
+- `then unmonitor` on a service also unmonitors everything that depends on it, directly or not. In the example, `db` going missing for 3 cycles unmonitors `db` and `app`.
+- `jane unmonitor <service>` does the same by hand, and `jane monitor <service>` turns the service and the services it depends on back on (see [CLI](cli.md#monitor--unmonitor-subcommands)).
+- Unmonitored services are not run at all, are listed in `state.json` under `unmonitored_services`, and are sent to HQ as `unmonitored_services`.
+
+What it does not do (Monit does): `start`, `stop` and `restart` actions only run the service's own programs. They don't first stop dependents or start dependencies.
 
 ### Schedules
 
@@ -147,6 +170,25 @@ jane.conf:5:5: schedule 'tue-thu 12am-5pm' overlaps schedule 'mon-wed 3am-5pm' (
 
 Windows that touch (`08:00-12:00` and `12:00-16:00` on the same days) don't overlap.
 
+**Cron schedules.** A quoted five-field cron expression works as a schedule line too:
+
+```
+check process sshd matching "/usr/sbin/sshd"
+    schedule "*/15 9-17 * * 1-5"      # weekdays 09:00-17:59, checked every 15 minutes
+
+check program nightly with path "/usr/local/bin/verify-backup.sh"
+    schedule "30 2 * * *"             # once a day at 02:30
+```
+
+The fields are `minute hour day-of-month month day-of-week`, with `*`, lists (`1,15`), ranges (`9-17`), steps (`*/15`, `0-30/10`) and the names `jan-dec` and `sun-sat` (day of week `0` or `7` is Sunday). As in cron, if both day-of-month and day-of-week are restricted, a day matches when either does.
+
+- The **month, day and hour** fields are the window, like `mon-fri 09:00-17:00` above (note that `9-17` includes the whole of hour 17, so it runs until 17:59). Outside it the check is reported as unmonitored, as for any schedule.
+- The **minute** field says when the check runs inside the window: `*/15` runs it at :00, :15, :30 and :45, **not** every 15 cycles. It doesn't depend on `set cycle`; between runs the last result is kept. With a cycle longer than a minute, a matching minute that falls between two cycles still triggers a run on the next one.
+- `*` as the minute field runs the check once a minute at most. Plain `schedule mon-fri 09:00-17:00` runs it every cycle.
+- Cron lines can be mixed with plain ones and may overlap each other (the check is in the window if any line covers it). A plain line wins inside its own window: the check runs every cycle there.
+- Combine with `every N cycles` only if you mean both: the check must satisfy both.
+- Not supported: `@daily`-style shortcuts, `L`, `W`, `#`, and `?`.
+
 Notes:
 
 - Outside its windows the check does not run. Jane reports it as **unmonitored** instead of dropping it: HQ still receives the check, with `status` `"unmonitored"`, the same name as its last results, `current` `"-"`, and a message such as `Not monitored: outside schedule (mon 6pm-7pm); next run Mon 18:00`. Nothing about it can alert while it is outside its windows, and its cycle history is kept as it was. A check that has never run (the agent started outside the window) is reported once under a default name such as `Process sshd`.
@@ -168,8 +210,8 @@ Notes:
 | `check fifo <name>` | `with path <path>` | always checks that a named pipe exists; owner, group, permission and timestamp tests |
 | `check process <name>` | `matching "<pattern>"` or `with pidfile <path>` | always checks that the process is running (`matching` works as described in [Checks › Process](checks.md#process)); resource tests below |
 | `check program <name>` | `with path "<command>"` | `status <op> <n>` on the exit code; `content = "<regex>"` / `content != "<regex>"` on stdout+stderr. Without rules it just runs. |
-| `check host <name>` | `with address <host>` | `failed port <n> [type tcp] [expect "<regex>"]`, one TCP connection check per port (named `<name>:<port>` when there are several) |
-| `check network <name>` | `with interface <iface>` | always checks that the link is up |
+| `check host <name>` | `with address <host>` | `failed port <n> [type tcp\|udp] [expect "<regex>"]`, one connection check per port (named `<name>:<port>`, or `<name>:<port>/udp`, when there are several); `failed ping [count <n>]`, an ICMP echo check (`<name>:ping`). See [Port checks](#port-checks) and [Ping](#ping) |
+| `check network <name>` | `with interface <iface>` | always checks that the link is up; `link errors`, `changed link capacity`, `saturation`, `upload`/`download` rates and `total uploaded`/`downloaded` ([details](#network-interface-tests)) |
 | `check bandwidth <name>` (Jane only) | `with address <host> [port <n>]` | `bandwidth < <n> Mbps` via iperf3 (default port 5201) |
 
 Only one `check system` is allowed. Service names must be unique.
@@ -238,6 +280,29 @@ Note that `matching` often finds a wrapper shell whose work happens in child pro
 
 The comparisons `>`, `>=`, `<`, `<=`, `=`, `!=` all work here. Each test is its own result, named e.g. `Process app cpu > 80%`.
 
+### Network interface tests
+
+```
+check network eth0 with interface eth0
+    if link down then alert
+    if changed link capacity then alert
+    if saturation > 90% then alert
+    if upload > 500 kB/s then alert
+    if download > 1000 packets/s then alert
+    if total downloaded > 1 GB in last 2 hours then alert
+```
+
+| Test | Meaning |
+|---|---|
+| `link down` | The interface's operstate is not `up` (also the default check) |
+| `link errors` | New transmit or receive errors since the previous check |
+| `changed link capacity` | Link speed or duplex changed (`changed link` also works) |
+| `saturation <op> <n>%` | The busier of upload and download as a percentage of the link speed; `n/a` without a link speed |
+| `upload <op> <n> <unit>/s`, `download …` | Average rate since the previous check. Units: `B`, `kB`, `MB`, `GB`, … per second (or `/min`, `/h`), or `packets/s` |
+| `total uploaded <op> <size> in last <n> minutes\|hours\|day`, `total downloaded …` | Traffic within the window, in bytes (`1 GB`) or `packets`. The window is at most one day; `uploaded` / `downloaded` without `total` also work. |
+
+`for N cycles` and every action work on each rule. `in last` is only valid on the total tests. Selecting the interface by IP address (`with address`) isn't supported yet. More in [Checks › Network interface](checks.md#network-interface).
+
 ### Port checks
 
 `if failed port <n> ...` (in `check host`, or in `check process` for `localhost` / `failed host <addr> port <n>`) passes when the TCP connection succeeds and every option below holds:
@@ -264,8 +329,52 @@ check host web with address www.example.com
 | `certificate valid <op> <n> days` | TLS: days until the server certificate expires, e.g. `certificate valid > 30 days` |
 | `ssl options {verify: enable}` | Verify the certificate chain and hostname. Off by default, as in Monit, so self-signed and internal certificates work. With a bare IP address, only the chain is verified unless `hostheader` gives a name. |
 | `timeout <n> seconds` | Connect/read timeout; default one daemon cycle minus 1 second |
+| `type udp` | Test a UDP port instead of TCP: see [UDP ports](#udp-ports) |
 
-`with`, `and` and `using` are optional filler. The result shows the status and days left (e.g. `200 OK, cert 45d`), and the message says which condition failed. Each rule is one result: `Network Connection web` for a single rule, or `web:443`, `web:80`, `web:80 (2)` when there are several. UDP, `retry` (use `for N cycles`) and protocol tests other than http/https aren't supported.
+`with`, `and` and `using` are optional filler. The result shows the status and days left (e.g. `200 OK, cert 45d`), and the message says which condition failed. Each rule is one result: `Network Connection web` for a single rule, or `web:443`, `web:80`, `web:80 (2)` when there are several. `retry` (use `for N cycles`) and protocol tests other than http/https (and dns/ntp over UDP) aren't supported.
+
+#### UDP ports
+
+```
+check host dns with address 10.0.0.2
+    if failed port 53 type udp protocol dns then alert
+    if failed port 123 type udp protocol ntp then alert
+    if failed port 9999 type udp send "PING\n" expect "^PONG" then alert
+    if failed port 5060 type udp then alert
+```
+
+UDP has no handshake, so what "open" means depends on what you ask for:
+
+| Test | Passes when |
+|---|---|
+| `protocol dns` | The server answers a DNS query (for the root NS records) with a response carrying the same id |
+| `protocol ntp` | The server answers an NTP client packet with a server reply |
+| `send "<text>"` and/or `expect "<regex>"` | The server answers, and the reply's first line matches `expect`. `send` takes `\r`, `\n`, `\t`, `\\` and `\xNN`. With no `send`, an empty datagram is sent. |
+| nothing else | The port isn't refused: Jane sends an empty datagram and fails only if the host answers with ICMP "port unreachable". Silence passes, because an open port that ignores the datagram looks the same as a filtered one. |
+
+A test with a protocol, `send`/`expect` fails on silence after the `timeout` (default one cycle minus 1 second). `type udp` can't be combined with `protocol http`/`https`, `type tcpssl`, `ssl` or `certificate`, and `send` needs `type udp`. UDP also works in `check process` port tests.
+
+### Ping
+
+```
+check host gateway with address 10.0.0.1
+    if failed ping then alert
+    if failed ping count 5 with timeout 10 seconds then alert
+    if failed icmp type echo count 3 interface eth1 then alert
+```
+
+Sends ICMP echo requests and fails when **none** of them is answered. `icmp type echo` is Monit's spelling of the same test.
+
+| Option | Meaning |
+|---|---|
+| `count <n>` | Echo requests to send (default 3, at most 100) |
+| `timeout <n> seconds` | How long to wait for the last reply. Default: one cycle minus 1 second, at most 5 |
+| `interface <name>` | Send from this interface (`ping -I`) |
+| `family ipv4\|ipv6` | Force the address family |
+| `size <n>` | Payload size in bytes |
+| `address <host>` | Ping this host instead of the service's `with address` |
+
+Jane runs the system `ping` command, so it needs no raw-socket privileges of its own. `ping` must be installed and permitted for the Jane user (setuid, `cap_net_raw`, or `net.ipv4.ping_group_range` covering its group, which is the default on most current distributions); if it isn't, the result is an alert whose message is `ping`'s own error. The result shows `received/sent replies, avg <ms>`. The whole check takes up to `count` seconds plus the timeout when the host is down, so keep `count` low on short cycles.
 
 ### File, directory and fifo tests
 
@@ -326,10 +435,8 @@ These parse, but the check engine can't act on them yet. Each one produces a war
 
 | Feature | What happens today |
 |---|---|
-| `then unmonitor` | The rule only alerts |
-| `every "<cron spec>"` | The check runs every cycle |
-| `depends on` | Ignored |
-| filesystem `read rate` / `write rate` / `service time`, ping, protocol tests other than http/https, … | The rule is skipped (`protocol` falls back to a plain connection check) |
+| `every "<cron spec>"` | The check runs every cycle. Use `schedule "<cron spec>"` instead |
+| filesystem `read rate` / `write rate` / `service time`, protocol tests other than http/https (and dns/ntp over UDP), … | The rule is skipped (`protocol` falls back to a plain connection check) |
 | `>` only | Other comparisons on cpu, memory, loadavg and filesystem rules are skipped |
 
 The full list of missing tests is tracked in [issue #2](https://github.com/perfecto25/jane/issues/2).

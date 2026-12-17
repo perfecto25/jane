@@ -49,13 +49,27 @@ module Jane
     # trigger actions.
     private def evaluate(config : Config, config_path : String, scheduler : Scheduler, engine : Engine) : Array(Monitor::Check)
       scheduler.tick
-      all_checks = Monitor.perform_checks(config, scheduler)
+      disabled = State.unmonitored_services(config_path).to_set
+      engine.forget(disabled) # so a service starts from scratch when monitored again
+      all_checks = Monitor.perform_checks(config, scheduler, disabled)
       unmonitored_tags = State.unmonitored_tags(config_path)
       monitored = all_checks.reject { |c| c.tags.any? { |t| unmonitored_tags.includes?(t) } }
       # Checks outside their `schedule` come back as "unmonitored" results.
       # They skip the engine (no history, no actions) but are still reported.
       idle, active = monitored.partition(&.unmonitored?)
       Monitor.collapse_levels(engine.process(active)) + Monitor.collapse_levels(idle)
+    end
+
+    # The Engine, with `then unmonitor` wired to state.json: the service and
+    # everything that depends on it stop being checked until `jane monitor <service>`.
+    private def build_engine(config : Config, config_path : String, logger : Logger) : Engine
+      hook = ->(service : String, check : String) do
+        names = config.with_dependents(service)
+        added = State.unmonitor_services(config_path, names)
+        logger.warn("#{check}: unmonitoring #{added.join(", ")} (run 'jane monitor #{service}' to resume)") unless added.empty?
+        nil
+      end
+      Engine.new(Executor.new(logger).runner, hook)
     end
 
     # HQ receives the raw text of the control file.
@@ -65,7 +79,7 @@ module Jane
 
     private def run_hq_loop(config : Config, config_path : String, hq : HQConfig, cycle : Int32, logger : Logger)
       scheduler = Scheduler.new
-      engine = Engine.new(Executor.new(logger).runner)
+      engine = build_engine(config, config_path, logger)
       loop do
         begin
           filtered_checks = evaluate(config, config_path, scheduler, engine)
@@ -80,6 +94,7 @@ module Jane
             results["metrics"] = metrics
           end
           results["unmonitored"] = unmonitored_tags
+          results["unmonitored_services"] = State.unmonitored_services(config_path)
           results["config"] = config_json
 
           data = serialize_results(results, logger)
@@ -98,7 +113,7 @@ module Jane
       alerter = Alerter.new(email_config, logger)
       logger.info("Standalone alert mode: emails to #{email_config.send_to} via #{email_config.smtp_server}:#{email_config.smtp_port}")
       scheduler = Scheduler.new
-      engine = Engine.new(Executor.new(logger).runner)
+      engine = build_engine(config, config_path, logger)
       loop do
         begin
           filtered_checks = evaluate(config, config_path, scheduler, engine)

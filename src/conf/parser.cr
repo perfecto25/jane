@@ -36,12 +36,12 @@ module Jane
         "=" => Op::EQ, "==" => Op::EQ, "!=" => Op::NE, "<>" => Op::NE,
       }
 
-      UNITS = %w(% b kb mb gb tb pb k m g t bps kbps mbps gbps s sec second seconds min minute minutes h hour hours d day days ms)
+      UNITS = %w(% b kb mb gb tb pb k m g t bps kbps mbps gbps s sec second seconds min minute minutes h hour hours d day days ms packet packets pkt pkts)
 
       NUMBER_WITH_UNIT = /\A(-?\d+(?:\.\d+)?)([a-zA-Z%]*(?:\/[a-zA-Z]+)?)\z/
 
       # Rates: <size or operations>/<period>, e.g. MB/s, kb/min, operations/s
-      RATE_BASES   = %w(b kb mb gb tb k m g t operation operations ops op)
+      RATE_BASES   = %w(b kb mb gb tb k m g t operation operations ops op packet packets pkt pkts)
       RATE_PERIODS = %w(s sec second m min minute h hour d day)
 
       def self.unit?(unit : String) : Bool
@@ -371,6 +371,7 @@ module Jane
         rule.op = op
         rule.values = parse_values if op && op != Op::Changed
 
+        parse_window(rule)
         parse_cycles(rule)
 
         then_tok = current
@@ -457,6 +458,30 @@ module Jane
         end
       end
 
+      WINDOW_UNITS = {
+        "minute" => 60, "minutes" => 60, "min" => 60,
+        "hour" => 3600, "hours" => 3600,
+        "day" => 86400, "days" => 86400,
+      }
+
+      # in last [<n>] minute(s) | hour(s) | day(s)      (Monit's totals)
+      private def parse_window(rule : Rule)
+        return unless current.word?("in")
+        in_tok = advance
+        expect_word("last")
+        n = 1
+        if current.kind.word? && current.text =~ /\A\d+\z/
+          n = expect_integer("a number after 'in last'")
+        end
+        unit_tok = current
+        unless unit_tok.kind.word? && (secs = WINDOW_UNITS[unit_tok.text.downcase]?)
+          error("expected minutes, hours or days after 'in last', got #{unit_tok}", unit_tok)
+        end
+        advance
+        error("the window must be at least 1", in_tok) if n < 1
+        rule.window = n * secs
+      end
+
       private def parse_cycles(rule : Rule)
         for_tok = current
         had_for = skip_word("for")
@@ -520,6 +545,10 @@ module Jane
       # schedule <day>[-<day>][,<day>...] <start>-<end>
       private def parse_schedule(service : Service)
         kw = advance
+        if current.kind.string?
+          parse_cron_schedule(service, kw)
+          return
+        end
         days_tok = current
         spec_tokens = parse_word_list("a day or day range (mon, mon-fri, sat,sun) after 'schedule'")
         times_tok = current
@@ -544,6 +573,17 @@ module Jane
                 "schedules of one check must not overlap", kw)
         end
         service.schedules << window
+      end
+
+      # schedule "<minute> <hour> <day-of-month> <month> <day-of-week>"
+      private def parse_cron_schedule(service : Service, kw : Token)
+        tok = advance
+        cron = begin
+          CronSpec.new(tok.text.strip)
+        rescue ex : ScheduleError
+          error(ex.message.not_nil!, tok)
+        end
+        service.schedules << ScheduleWindow.cron(cron, kw.pos.line)
       end
 
       private def parse_word_list(what : String) : Array(String)

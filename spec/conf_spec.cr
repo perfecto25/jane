@@ -336,17 +336,91 @@ describe Jane::Conf::Builder do
           if read rate > 10 MB/s then alert
           if space usage > 90% then unmonitor
       check host h with address 10.0.0.1
-          if failed ping then alert
-      check process p matching "p"
-          depends on r
+          if response time > 1 second then alert
       CONF
     warnings.should eq [
       "test.conf:2:5: test 'read rate' is not supported yet for 'check filesystem'; rule skipped",
-      "test.conf:3:5: 'then unmonitor' is not supported yet; the rule will only alert",
-      "test.conf:5:5: test 'failed ping' is not supported yet for 'check host'; rule skipped",
-      "test.conf:4:1: 'check host h' has no 'if failed port' rule; nothing will be checked",
-      "test.conf:6:1: 'depends on' is not supported yet and was ignored",
+      "test.conf:5:5: test 'response time' is not supported yet for 'check host'; rule skipped",
+      "test.conf:4:1: 'check host h' has no 'if failed port' or 'if failed ping' rule; nothing will be checked",
     ]
+  end
+
+  it "builds then unmonitor as a policy flag without commands" do
+    config, warnings = build(%(check process a matching "a"\n if not exist for 2 cycles then unmonitor))
+    warnings.should be_empty
+    p = config.check.processes["a"].policy
+    {p.unmonitor, p.commands, p.action}.should eq({true, [] of String, "unmonitor"})
+  end
+
+  it "resolves depends on into a graph with dependents and dependencies" do
+    config, warnings = build(<<-CONF)
+      check filesystem fs with path /
+          if space usage > 90% then alert
+      check process db matching "db"
+          depends on fs
+      check process app matching "app"
+          depends on db, fs
+      check process web matching "web"
+          depends on app
+          depends on fs
+      CONF
+    warnings.should be_empty
+    config.depends["web"].should eq ["app", "fs"]
+    config.with_dependents("db").sort.should eq ["app", "db", "web"]
+    config.with_dependencies("web").sort.should eq ["app", "db", "fs", "web"]
+    config.with_dependents("web").should eq ["web"]
+  end
+
+  it "rejects depends on an unknown service, itself, or a loop" do
+    expect_raises(Jane::Conf::ParseError, /depends on 'nope', which is not a service/) do
+      build(%(check process a matching "a"\n depends on nope))
+    end
+    expect_raises(Jane::Conf::ParseError, /cannot depend on itself/) do
+      build(%(check process a matching "a"\n depends on a))
+    end
+    expect_raises(Jane::Conf::ParseError, /dependency loop: a -> b -> c -> a/) do
+      build(%(check process a matching "a"\n depends on b\ncheck process b matching "b"\n depends on c\ncheck process c matching "c"\n depends on a))
+    end
+  end
+
+  it "builds ping and udp rules for check host" do
+    config, warnings = build(<<-CONF)
+      check host h with address 10.0.0.1
+          if failed ping then alert
+          if failed icmp type echo count 5 with timeout 10 seconds then alert
+          if failed ping count 2 interface eth1 family ipv4 size 100 address 10.0.0.2 then alert
+          if failed port 53 type udp protocol dns then alert
+          if failed port 9999 type udp send "PING\\n" expect "^PONG" timeout 2 seconds then alert
+      CONF
+    warnings.should be_empty
+    conns = config.check.network_connections
+    conns.keys.should eq ["h:ping", "h:ping (2)", "h:ping (3)", "h:53/udp", "h:9999/udp"]
+    a, b, c = conns["h:ping"].ping.not_nil!, conns["h:ping (2)"].ping.not_nil!, conns["h:ping (3)"].ping.not_nil!
+    {a.address, a.count, a.timeout}.should eq({"10.0.0.1", 3, nil})
+    {b.count, b.timeout}.should eq({5, 10})
+    {c.address, c.count, c.interface, c.family, c.size}.should eq({"10.0.0.2", 2, "eth1", 4, 100})
+    dns = conns["h:53/udp"].probe.not_nil!
+    {dns.udp, dns.udp_protocol, dns.protocol_name}.should eq({true, "dns", "dns"})
+    gen = conns["h:9999/udp"].probe.not_nil!
+    {gen.send, gen.expect.not_nil!.source, gen.timeout}.should eq({"PING\n", "^PONG", 2})
+  end
+
+  it "rejects bad ping and udp options" do
+    expect_raises(Jane::Conf::ParseError, /unknown ping option 'bogus'/) { build(%(check host h with address x\n if failed ping bogus 1 then alert)) }
+    expect_raises(Jane::Conf::ParseError, /only ICMP 'type echo'/) { build(%(check host h with address x\n if failed icmp type timestamp then alert)) }
+    expect_raises(Jane::Conf::ParseError, /at least 1/) { build(%(check host h with address x\n if failed ping count 0 then alert)) }
+    expect_raises(Jane::Conf::ParseError, /ipv4 or ipv6/) { build(%(check host h with address x\n if failed ping family ipx then alert)) }
+    expect_raises(Jane::Conf::ParseError, /can't be combined with http/) { build(%(check host h with address x\n if failed port 53 type udp protocol https then alert)) }
+    expect_raises(Jane::Conf::ParseError, /'send' needs 'type udp'/) { build(%(check host h with address x\n if failed port 53 send "x" then alert)) }
+    expect_raises(Jane::Conf::ParseError, /can't be combined with 'protocol dns'/) { build(%(check host h with address x\n if failed port 53 type udp protocol dns send "x" then alert)) }
+  end
+
+  it "lets a program check restart itself by re-running its command" do
+    config, _ = build(%(check program a with path /bin/a.sh\n timeout 600\n if status != 0 then restart\ncheck program b with path /bin/b.sh\n if status != 0 then restart\n stop program = "/bin/stop-b"\n start program = "/bin/start-b"))
+    a = config.check.programs["a"]
+    a.timeout.should eq 600
+    a.rules.first.policy.commands.should eq ["/bin/a.sh"]
+    config.check.programs["b"].rules.first.policy.commands.should eq ["/bin/stop-b", "/bin/start-b"]
   end
 
   it "builds policies from cycle windows, exec, repeat, restart and recovery" do
@@ -427,7 +501,7 @@ describe Jane::Conf::Builder do
     expect_raises(Jane::Conf::ParseError, /can only be tested for change/) { build(%(check process a matching "a"\n if pid > 3 then alert)) }
     expect_raises(Jane::Conf::ParseError, /needs a percentage, e.g./) { build(%(check process a matching "a"\n if cpu > 3 GB then alert)) }
     expect_raises(Jane::Conf::ParseError, /needs a duration/) { build(%(check process a matching "a"\n if uptime > 3 GB then alert)) }
-    expect_raises(Jane::Conf::ParseError, /only TCP ports/) { build(%(check process a matching "a"\n if failed port 53 type udp then alert)) }
+    expect_raises(Jane::Conf::ParseError, /must be tcp, tcpssl or udp/) { build(%(check process a matching "a"\n if failed port 53 type sctp then alert)) }
   end
 
   it "keeps expect patterns on host port checks" do

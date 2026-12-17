@@ -89,8 +89,9 @@ module Jane
         puts "  -v, --version           Show version"
         puts ""
         puts "Subcommands:"
-        puts "  unmonitor <tag>         Unmonitor all checks with the given tag (group)"
-        puts "  monitor <tag>           Re-monitor all checks with the given tag (group)"
+        puts "  unmonitor <tag|service> Unmonitor the checks with the given tag (group), or a service"
+        puts "                          and the services depending on it"
+        puts "  monitor <tag|service>   Re-monitor a tag, or a service and the services it depends on"
       end
     end
 
@@ -126,9 +127,16 @@ module Jane
       added_tags = [] of String
 
       input_tags.each do |tag|
+        # A service name unmonitors that service and the ones depending on it.
+        if config.depends.has_key?(tag)
+          names = config.with_dependents(tag)
+          added = State.unmonitor_services(config_path, names)
+          puts added.empty? ? "Service '#{tag}' is already unmonitored" : "Unmonitored: #{added.join(", ")}"
+          puts "To monitor again, run: jane monitor #{tag}"
+        end
         matching = find_checks_with_tag(config, tag)
         if matching.empty?
-          puts "No checks found with tag '#{tag}'"
+          puts "No checks found with tag '#{tag}'" unless config.depends.has_key?(tag)
           next
         end
         all_matching.concat(matching)
@@ -155,14 +163,25 @@ module Jane
       unmonitored = State.unmonitored_tags(config_path)
       # With no tag given, re-monitor everything currently unmonitored
       input_tags = tag_arg ? parse_tag_arg(tag_arg) : unmonitored.dup
+      resumed = [] of String
+      if tag_arg.nil?
+        resumed = State.monitor_services(config_path, State.unmonitored_services(config_path))
+        puts "Monitored again: #{resumed.join(", ")}" unless resumed.empty?
+      end
       if input_tags.empty?
-        puts "All checks are already monitored"
+        puts "All checks are already monitored" if resumed.empty? && (tag_arg.nil? || !config.depends.has_key?(tag_arg))
         return
       end
       all_matching = [] of String
       removed_any = false
 
       input_tags.each do |tag|
+        # A service name resumes that service and the ones it depends on.
+        if config.depends.has_key?(tag)
+          removed = State.monitor_services(config_path, config.with_dependencies(tag))
+          puts removed.empty? ? "Service '#{tag}' is already monitored" : "Monitored again: #{removed.join(", ")}"
+          next unless unmonitored.includes?(tag)
+        end
         unless unmonitored.includes?(tag)
           puts "Tag '#{tag}' is already monitored"
           next

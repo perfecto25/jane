@@ -18,6 +18,34 @@ module Jane
 
     property top_procs : Bool # `set top_procs on|off`: add the busiest processes to the metrics (default off)
 
+    # Every service name in the control file => the services it `depends on`.
+    property depends = {} of String => Array(String)
+    # Name of the `check system` service, which owns the cpu and memory checks.
+    property system_name : String? = nil
+
+    # The service plus everything that depends on it, directly or not.
+    def with_dependents(name : String) : Array(String)
+      closure(name) { |n| @depends.select { |_, deps| deps.includes?(n) }.keys }
+    end
+
+    # The service plus everything it depends on, directly or not.
+    def with_dependencies(name : String) : Array(String)
+      closure(name) { |n| @depends[n]? || [] of String }
+    end
+
+    private def closure(name : String, & : String -> Array(String)) : Array(String)
+      seen = [name]
+      queue = [name]
+      until queue.empty?
+        yield(queue.shift).each do |n|
+          next if seen.includes?(n)
+          seen << n
+          queue << n
+        end
+      end
+      seen
+    end
+
     def initialize(@log, @check, @defaults, @hq = nil, @alert = nil, @metrics = true, @top_procs = false)
     end
 
@@ -191,12 +219,54 @@ module Jane
   class InterfaceCheck
     property every : Int32 = 1 # run every N cycles
     property schedule : Schedule = Schedule.new # `schedule` stanzas; empty = always
-    property policy : Policy = Policy.new
+    property policy : Policy = Policy.new # `if link down`
+    property rules : Array(InterfaceRule) = [] of InterfaceRule
     property name : String?
     property interface : String
     property tags : Array(String)
 
     def initialize(@name, @interface, @tags = [] of String)
+    end
+  end
+
+  # A traffic or link test of `check network`:
+  #   upload / download      bytes (:bytes_rate) or packets (:packets_rate) per second
+  #   total_up / total_down  bytes (:bytes) or packets (:packets) within the last `window` seconds
+  #   saturation             % of the link speed (:percent), the busier direction
+  #   capacity               op Changed: speed or duplex changed
+  #   errors                 transmit or receive errors since the last cycle
+  class InterfaceRule
+    getter test : String
+    getter op : Conf::Op
+    getter value : Float64
+    getter unit : Symbol # :bytes_rate, :packets_rate, :bytes, :packets, :percent, :none
+    getter window : Int32?
+    getter policy : Policy
+
+    def initialize(@test, @op, @value = 0.0, @unit = :none, @window = nil, @policy = Policy.new)
+    end
+
+    def label : String
+      case @test
+      when "capacity" then "link capacity"
+      when "errors"   then "link errors"
+      else
+        name = {"upload" => "upload", "download" => "download", "total_up" => "total uploaded",
+                "total_down" => "total downloaded", "saturation" => "saturation"}[@test]
+        text = "#{name} #{Jane.op_symbol(@op)} #{format_value}"
+        (w = @window) ? "#{text} in last #{Jane.format_duration(w.to_f64)}" : text
+      end
+    end
+
+    def format_value : String
+      case @unit
+      when :percent      then "#{Jane.trim_float(@value)}%"
+      when :bytes_rate   then "#{Jane.format_size(@value)}/s"
+      when :packets_rate then "#{Jane.trim_float(@value)} packets/s"
+      when :bytes        then Jane.format_size(@value)
+      when :packets      then "#{Jane.trim_float(@value)} packets"
+      else                    Jane.trim_float(@value)
+      end
     end
   end
 
@@ -210,8 +280,24 @@ module Jane
     property tags : Array(String)
     property expect : Regex? = nil # first line the server sends must match
     property probe : PortProbe? = nil # TLS, HTTP and certificate options
+    property ping : PingProbe? = nil  # `if failed ping`: ICMP echo instead of a port test
 
     def initialize(@name, @address, @port, @tags = [] of String)
+    end
+  end
+
+  # `if failed ping [count N] [with timeout N seconds] [interface IF]
+  # [family ipv4|ipv6] [size N] [address HOST]`: sends ICMP echo requests and
+  # passes when at least one reply arrives.
+  class PingProbe
+    property address : String
+    property count : Int32 = 3
+    property timeout : Int32? = nil # seconds to wait for a reply; default: the daemon cycle - 1, at most 5
+    property interface : String? = nil
+    property family : Int32? = nil  # 4 or 6
+    property size : Int32? = nil    # payload bytes
+
+    def initialize(@address)
     end
   end
 
@@ -363,11 +449,15 @@ module Jane
     property cert_days : Float64 = 0.0
     property verify : Bool = false       # verify the certificate chain and hostname (Monit's default: off)
     property timeout : Int32? = nil      # seconds; default: the daemon cycle - 1
+    property udp : Bool = false          # type udp: send a datagram instead of opening a TCP connection
+    property send : String? = nil        # udp: payload to send (default: an empty datagram, or the protocol's request)
+    property udp_protocol : String? = nil # udp: "dns" or "ntp"; the reply must be a valid answer
 
     def initialize(@address, @port, @expect = nil)
     end
 
     def protocol_name : String
+      return @udp_protocol || "udp" if @udp
       @http ? (@ssl ? "https" : "http") : (@ssl ? "tcpssl" : "tcp")
     end
   end

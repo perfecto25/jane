@@ -12,13 +12,14 @@ module Jane
     getter commands : Array(String)          # run when the result starts failing
     getter repeat : Int32?                   # re-run commands every N cycles while failing
     getter recovery_commands : Array(String) # run when the result recovers
+    getter unmonitor : Bool                  # `then unmonitor`: stop monitoring the service when it starts failing
 
     def initialize(@times = 1, @cycles = 1, @action = "alert", @commands = [] of String,
-                   @repeat = nil, @recovery_commands = [] of String)
+                   @repeat = nil, @recovery_commands = [] of String, @unmonitor = false)
     end
 
     def default? : Bool
-      @times == 1 && @cycles == 1 && @commands.empty? && @recovery_commands.empty?
+      @times == 1 && @cycles == 1 && @commands.empty? && @recovery_commands.empty? && !@unmonitor
     end
 
     def window_description : String
