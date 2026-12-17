@@ -16,7 +16,7 @@ Jane is a single binary with three main jobs:
 | `src/jane.cr` | Entry point. Parses `ARGV` (pulling out `--fix` first), dispatches to a mode, and handles the `monitor`/`unmonitor` subcommands. Any uncaught exception is printed as `Error running Jane: <message>`. |
 | `src/config.cr` | The typed config objects (`Config`, `CheckConfig`, `CPUCheck`, `Threshold`, rules, …) and `Config.load`. |
 | `src/conf/` | The control file parser: `lexer.cr` (tokens), `parser.cr` (syntax tree, includes) and `builder.cr` (syntax tree → config objects, warnings). |
-| `src/rules/` | The rule engine (`engine.cr`: cycle windows, actions), `scheduler.cr` (`every N cycles`), `policy.cr` and `shell.cr` (commands with a timeout). |
+| `src/rules/` | The rule engine (`engine.cr`: cycle windows, actions, the `then unmonitor` hook), `scheduler.cr` (`every N cycles`, and cron `schedule` minutes), `policy.cr` and `shell.cr` (commands with a timeout). |
 | `src/monitor.cr` | Defines `Monitor::Check` (one result row). `perform_checks` runs every configured check, and `display_status` renders the status table. |
 | `src/utils/cpu.cr` | CPU usage, IO wait, load average (`/proc/stat`, `/proc/loadavg`, `/proc/cpuinfo`). |
 | `src/utils/memory.cr` | Memory and swap usage (`/proc/meminfo`). |
@@ -27,11 +27,11 @@ Jane is a single binary with three main jobs:
 | `src/utils/generate.cr` | Prints a starter control file for the host (`jane -g`). |
 | `src/lint.cr` | The control file linter and fixer (`jane -l`, `jane -l --fix`): style rules layered on top of the parser's syntax check. |
 | `src/info.cr` | Host info table (`jane -i`) and the `Metrics` struct sent to HQ. |
-| `src/rules/schedule.cr` | `schedule` stanzas: day and time parsing, validation, and the `active?(time)` test used by `Monitor.perform_checks`. |
+| `src/rules/schedule.cr` | `schedule` stanzas: day and time parsing, validation, `CronSpec` (cron expressions), the `active?(time)` window test used by `Monitor.perform_checks`, and `due?` (whether a cron minute has passed since the last run). |
 | `src/utils/topprocs.cr` | The top 30 processes by memory, CPU and disk I/O for `set top_procs on`, built on `proctable.cr`. |
 | `src/daemon.cr` | The daemon loops (HQ and standalone alert) and serialization for HQ. |
 | `src/alert.cr` | `Alerter`, which sends an email on ok → alert transitions (and when a multi-level check climbs a level) using a minimal built-in SMTP client. |
-| `src/state.cr` | Reads and writes `state.json` (the list of unmonitored tags). |
+| `src/state.cr` | Reads and writes `state.json` (unmonitored tags and unmonitored services). |
 | `src/logger.cr` | Wraps Crystal's `Log` with a configurable level and destination. |
 
 ## The check cycle

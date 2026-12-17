@@ -66,6 +66,52 @@ describe Jane::Engine do
   end
 end
 
+describe "Engine unmonitor" do
+  it "calls the hook once, when the rule starts failing, and forgets a service on request" do
+    calls = [] of Tuple(String, String)
+    hook = ->(service : String, check : String) { calls << {service, check}; nil }
+    engine = Jane::Engine.new(->(_n : String, _c : Array(String), _r : String) { nil }, hook)
+    policy = Jane::Policy.new(times: 2, cycles: 2, action: "unmonitor", unmonitor: true)
+    raw = ->(status : Symbol) { c = result(status, policy); c.service = "web"; c }
+    [:alert, :alert, :alert, :ok].each { |s| engine.process([raw.call(s)]) }
+    calls.should eq [{"web", "Process web"}]
+
+    engine.forget(Set{"web"})
+    [:alert, :alert].each { |s| engine.process([raw.call(s)]) }
+    calls.size.should eq 2 # history was reset, so it fires again
+  end
+
+  it "does not call the hook for rules without then unmonitor" do
+    calls = 0
+    hook = ->(_s : String, _c : String) { calls += 1; nil }
+    engine = Jane::Engine.new(->(_n : String, _c : Array(String), _r : String) { nil }, hook)
+    c = result(:alert)
+    c.service = "web"
+    engine.process([c])
+    calls.should eq 0
+  end
+end
+
+describe Jane::State do
+  it "keeps unmonitored tags and services apart" do
+    dir = File.join(Dir.tempdir, "jane-state-#{Process.pid}")
+    Dir.mkdir_p(dir)
+    conf = File.join(dir, "jane.conf")
+    begin
+      Jane::State.save(conf, ["t"])
+      Jane::State.unmonitor_services(conf, ["a", "b"]).should eq ["a", "b"]
+      Jane::State.unmonitor_services(conf, ["b", "c"]).should eq ["c"]
+      Jane::State.save(conf, ["t", "u"]) # must not lose the services
+      Jane::State.unmonitored_services(conf).should eq ["a", "b", "c"]
+      Jane::State.monitor_services(conf, ["b", "zz"]).should eq ["b"]
+      Jane::State.unmonitored_services(conf).should eq ["a", "c"]
+      Jane::State.unmonitored_tags(conf).should eq ["t", "u"]
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+end
+
 describe Jane::Scheduler do
   it "runs a check on the first cycle and then every N cycles, reusing results in between" do
     scheduler = Jane::Scheduler.new
@@ -746,5 +792,164 @@ describe "Monitor.fit_widths" do
 
   it "stops at the minimum widths on very small terminals" do
     Jane::Monitor.fit_widths(rows, 40).should eq [14, 6, 7, 9, 16, 6]
+  end
+end
+
+describe Jane::Network::Ping do
+  it "parses iputils and busybox summaries" do
+    s = Jane::Network::Ping.parse("PING x\n3 packets transmitted, 2 received, 33% packet loss, time 2003ms\nrtt min/avg/max/mdev = 0.040/0.052/0.063/0.009 ms\n").not_nil!
+    {s.sent, s.received, s.avg_ms}.should eq({3, 2, 0.052})
+    b = Jane::Network::Ping.parse("3 packets transmitted, 0 packets received, 100% packet loss").not_nil!
+    {b.sent, b.received, b.avg_ms}.should eq({3, 0, nil})
+    Jane::Network::Ping.parse("ping: unknown host nope").should be_nil
+  end
+
+  it "builds the ping command line" do
+    p = Jane::PingProbe.new("10.0.0.1")
+    Jane::Network::Ping.arguments(p, 10).should eq ["-n", "-c", "3", "-W", "5", "10.0.0.1"]
+    Jane::Network::Ping.arguments(p, 3).should eq ["-n", "-c", "3", "-W", "2", "10.0.0.1"]
+    p.count, p.timeout, p.interface, p.family, p.size = 1, 9, "eth0", 6, 64
+    Jane::Network::Ping.arguments(p, 10).should eq ["-n", "-c", "1", "-W", "9", "-I", "eth0", "-6", "-s", "64", "10.0.0.1"]
+  end
+end
+
+describe "UDP port tests" do
+  # A throwaway UDP server on 127.0.0.1 answering with `reply` (or silent when nil).
+  serve = ->(reply : Proc(Bytes, Bytes?)) {
+    server = UDPSocket.new
+    server.bind("127.0.0.1", 0)
+    spawn do
+      buf = Bytes.new(2048)
+      while true
+        size, addr = server.receive(buf)
+        if r = reply.call(buf[0, size])
+          server.send(r, addr)
+        end
+      end
+    rescue
+    end
+    server
+  }
+  probe = ->(port : Int32, protocol : String?, send : String?, expect : Regex?) {
+    p = Jane::PortProbe.new("127.0.0.1", port, expect)
+    p.udp = true
+    p.udp_protocol = protocol
+    p.send = send
+    p.timeout = 1
+    Jane::Network::Connection.probe(p, 2)
+  }
+
+  it "accepts a valid DNS reply and rejects a bad one" do
+    good = serve.call(->(q : Bytes) : Bytes? { r = q.dup; r[2] = 0x81_u8; r })
+    probe.call(good.local_address.port, "dns", nil, nil).ok.should be_true
+    bad = serve.call(->(q : Bytes) : Bytes? { q.dup }) # QR bit not set
+    r = probe.call(bad.local_address.port, "dns", nil, nil)
+    {r.ok, r.current}.should eq({false, "bad reply"})
+  end
+
+  it "accepts an NTP server reply" do
+    ntp = serve.call(->(_q : Bytes) : Bytes? { r = Bytes.new(48); r[0] = 0x24_u8; r[1] = 2_u8; r })
+    probe.call(ntp.local_address.port, "ntp", nil, nil).ok.should be_true
+  end
+
+  it "matches expect against a reply to a custom payload, and fails when it is silent" do
+    echo = serve.call(->(q : Bytes) : Bytes? { String.new(q) == "PING" ? "PONG\n".to_slice : nil })
+    port = echo.local_address.port
+    probe.call(port, nil, "PING", /^PONG/).ok.should be_true
+    probe.call(port, nil, "PING", /^NOPE/).current.should eq "unexpected"
+    probe.call(port, nil, "HELLO", /^PONG/).current.should eq "timeout"
+  end
+
+  it "reports a closed port (ICMP unreachable) and passes a silent one without expectations" do
+    closed = UDPSocket.new
+    closed.bind("127.0.0.1", 0)
+    port = closed.local_address.port
+    closed.close
+    probe.call(port, nil, nil, nil).current.should eq "closed"
+    quiet = serve.call(->(_q : Bytes) : Bytes? { nil })
+    r = probe.call(quiet.local_address.port, nil, nil, nil)
+    {r.ok, r.current}.should eq({true, "no refusal"})
+  end
+end
+
+describe "check network traffic rules" do
+  # The loopback interface exists everywhere; UDP datagrams to ourselves move its counters.
+  chatter = -> {
+    a = UDPSocket.new
+    a.bind("127.0.0.1", 0)
+    b = UDPSocket.new
+    200.times { b.send("x" * 500, a.local_address) }
+    a.close
+    b.close
+  }
+  build = ->(rules : String) {
+    src = "check network lo with interface lo\n#{rules}"
+    parser = Jane::Conf::Parser.parse_string(src, "t.conf")
+    Jane::Conf::Builder.new(parser.document, parser.warnings).build.check.network_interfaces["lo"]
+  }
+  run = ->(key : String, iface : Jane::InterfaceCheck) {
+    Jane::Network::Interface.check_iface(key, iface).skip(1).map { |c| {c.name.sub("Network Interface #{key} (lo) ", ""), c.status} }
+  }
+
+  it "builds the rules with units, windows and policies" do
+    iface = build.call(<<-R)
+       if upload > 500 kB/s for 3 cycles then alert
+       if download > 1000 packets/s then alert
+       if saturation > 90% then alert
+       if total downloaded > 1 GB in last 2 hours then alert
+       if total uploaded > 900000 packets in last day then alert
+       if changed link capacity then alert
+       if link errors then alert
+       R
+    iface.rules.map { |r| {r.test, r.unit, r.value, r.window} }.should eq [
+      {"upload", :bytes_rate, 512000.0, nil}, {"download", :packets_rate, 1000.0, nil},
+      {"saturation", :percent, 90.0, nil}, {"total_down", :bytes, 1073741824.0, 7200},
+      {"total_up", :packets, 900000.0, 86400}, {"capacity", :none, 0.0, nil},
+      {"errors", :none, 0.0, nil},
+    ]
+    iface.rules.first.policy.times.should eq 3
+    iface.rules.map(&.label).first(5).should eq [
+      "upload > 500.00 KB/s", "download > 1000 packets/s", "saturation > 90%",
+      "total downloaded > 1.00 GB in last 2h", "total uploaded > 900000 packets in last 1d",
+    ]
+  end
+
+  it "rejects missing windows, long windows and units that don't fit" do
+    [
+      {"if total uploaded > 1 GB then alert", /needs a window/},
+      {"if total uploaded > 1 GB in last 2 days then alert", /at most 1 day/},
+      {"if saturation > 90 then alert", /needs a percentage/},
+      {"if upload > 5 then alert", /needs a rate/},
+      {"if download > 5 MB then alert", /needs a rate/},
+      {"if total uploaded > 5 kB/s in last hour then alert", /needs a size or a packet count/},
+    ].each do |rule, message|
+      expect_raises(Exception, message) { build.call(" #{rule}") }
+    end
+  end
+
+  it "measures first, then reports rates, totals, saturation (n/a on lo) and errors" do
+    iface = build.call(<<-R)
+       if upload > 1 B/s then alert
+       if download > 1 packets/s then alert
+       if upload > 1 TB/s then alert
+       if total uploaded > 1 B in last hour then alert
+       if total uploaded > 1 TB in last hour then alert
+       if saturation > 1% then alert
+       if link errors then alert
+       if changed link capacity then alert
+       R
+    first = run.call("a", iface)
+    first.map(&.[1]).should eq ["ok"] * 8 # nothing to compare with yet
+    chatter.call
+    sleep 100.milliseconds
+    second = run.call("a", iface).to_h
+    second["upload > 1 B/s"].should eq "alert"
+    second["download > 1 packets/s"].should eq "alert"
+    second["upload > 1.00 TB/s"].should eq "ok"
+    second["total uploaded > 1 B in last 1h"].should eq "alert"
+    second["total uploaded > 1.00 TB in last 1h"].should eq "ok"
+    second["saturation > 1%"].should eq "ok" # no link speed on lo
+    second["link errors"].should eq "ok"
+    second["link capacity"].should eq "ok"
   end
 end

@@ -11,13 +11,134 @@
 ## Windows don't wrap: the start must be before the end, and a range's first
 ## day before its last. A window ends at its end time exclusive, so
 ## 08:00-12:00 and 12:00-16:00 sit side by side without overlapping.
+##
+## A quoted cron expression is also a schedule:
+##
+##   schedule "*/15 9-17 * * 1-5"        minute hour day-of-month month day-of-week
+##
+## Its month, day and hour fields are the window (09:00-17:59 on weekdays
+## here) and its minute field says when inside the window the check runs: at
+## minutes 0, 15, 30 and 45, regardless of the daemon cycle. See CronSpec.
 
 module Jane
   class ScheduleError < Exception
   end
 
+  # A five-field cron expression: minute hour day-of-month month day-of-week.
+  # Supports `*`, lists (1,15), ranges (9-17), steps (*/15, 0-30/10) and the
+  # names jan-dec and sun-sat. Day of week is 0-7 (0 and 7 are Sunday). As in
+  # cron, when both day-of-month and day-of-week are restricted a day matches
+  # if either does.
+  class CronSpec
+    MONTH_NAMES = %w(jan feb mar apr may jun jul aug sep oct nov dec)
+    CRON_DAYS   = %w(sun mon tue wed thu fri sat)
+
+    getter text : String
+    getter minutes : Set(Int32)
+    getter hours : Set(Int32)
+    getter doms : Set(Int32)
+    getter months : Set(Int32)
+    getter dows : Set(Int32) # 0 = Sunday
+    @dom_any : Bool
+    @dow_any : Bool
+
+    def initialize(@text : String)
+      fields = @text.split
+      unless fields.size == 5
+        raise ScheduleError.new("cron schedule '#{@text}' needs 5 fields (minute hour day-of-month month day-of-week), got #{fields.size}")
+      end
+      @minutes = field(fields[0], 0, 59, "minute")
+      @hours = field(fields[1], 0, 23, "hour")
+      @doms = field(fields[2], 1, 31, "day-of-month")
+      @months = field(fields[3], 1, 12, "month", MONTH_NAMES, 1)
+      @dows = field(fields[4], 0, 7, "day-of-week", CRON_DAYS, 0).map { |d| d % 7 }.to_set
+      @dom_any = fields[2] == "*"
+      @dow_any = fields[4] == "*"
+    end
+
+    # Does `time` fall inside the schedule's window: month, day and hour
+    # match (the minute is when to run inside it, see #minute?).
+    def covers?(time : Time) : Bool
+      @months.includes?(time.month) && @hours.includes?(time.hour) && day?(time)
+    end
+
+    def minute?(time : Time) : Bool
+      @minutes.includes?(time.minute)
+    end
+
+    # The next moment after `time` (within 8 days) that the window opens.
+    def next_window_start(time : Time) : Time?
+      hour = Time.local(time.year, time.month, time.day, time.hour, location: time.location)
+      (1..192).each do |h|
+        t = hour + h.hours
+        return t if covers?(t) && !covers?(t - 1.hour)
+      end
+      nil
+    end
+
+    private def day?(time : Time) : Bool
+      dom = @doms.includes?(time.day)
+      dow = @dows.includes?(time.day_of_week.value % 7)
+      if !@dom_any && !@dow_any
+        dom || dow
+      else
+        dom && dow
+      end
+    end
+
+    private def field(spec : String, min : Int32, max : Int32, what : String, names : Array(String)? = nil, name_base : Int32 = 0) : Set(Int32)
+      values = Set(Int32).new
+      spec.split(',').each do |part|
+        raise ScheduleError.new("cron schedule '#{@text}' has an empty #{what} entry") if part.empty?
+        range, slash, step_text = part.partition('/')
+        step = 1
+        unless slash.empty?
+          step = step_text.to_i? || raise ScheduleError.new("cron #{what} step '#{step_text}' is not a number in '#{@text}'")
+          raise ScheduleError.new("cron #{what} step must be at least 1 in '#{@text}'") if step < 1
+        end
+        lo, hi = if range == "*"
+                   {min, max}
+                 else
+                   a, dash, b = range.partition('-')
+                   first = number(a, min, max, what, names, name_base)
+                   last = dash.empty? ? (slash.empty? ? first : max) : number(b, min, max, what, names, name_base)
+                   {first, last}
+                 end
+        raise ScheduleError.new("cron #{what} range '#{range}' runs backwards in '#{@text}'") if hi < lo
+        v = lo
+        while v <= hi
+          values << v
+          v += step
+        end
+      end
+      values
+    end
+
+    private def number(text : String, min : Int32, max : Int32, what : String, names : Array(String)?, name_base : Int32) : Int32
+      n = text.to_i?
+      if n.nil? && names && (i = names.index(text.downcase[0, 3]))
+        n = i + name_base
+      end
+      raise ScheduleError.new("'#{text}' is not a valid cron #{what} in '#{@text}'") unless n
+      raise ScheduleError.new("cron #{what} #{n} is out of range (#{min}-#{max}) in '#{@text}'") unless min <= n <= max
+      n
+    end
+  end
+
   struct ScheduleWindow
     DAY_NAMES = %w(mon tue wed thu fri sat sun)
+
+    # Set for a `schedule "<cron>"` window; days and times then cover everything.
+    getter cron : CronSpec? = nil
+
+    def self.cron(spec : CronSpec, line : Int32 = 0) : ScheduleWindow
+      w = new((0..6).to_a, 0, 1440, "cron \"#{spec.text}\"", line)
+      w.cron = spec
+      w
+    end
+
+    protected def cron=(@cron : CronSpec?)
+    end
 
     getter days : Array(Int32)  # 0 = Monday … 6 = Sunday, sorted
     getter start_min : Int32    # minutes after midnight
@@ -33,12 +154,18 @@ module Jane
     end
 
     def covers?(time : Time) : Bool
+      if c = @cron
+        return c.covers?(time)
+      end
       minute = time.hour * 60 + time.minute
       @days.includes?(ScheduleWindow.weekday(time)) && minute >= @start_min && minute < @end_min
     end
 
     # First moment after `time` (within a week) that this window opens.
     def next_start(time : Time) : Time?
+      if c = @cron
+        return c.next_window_start(time)
+      end
       (0..7).each do |offset|
         day = time + offset.days
         next unless @days.includes?(ScheduleWindow.weekday(day))
@@ -50,6 +177,7 @@ module Jane
 
     # Days shared with `other`, if the time windows also intersect.
     def overlap(other : ScheduleWindow) : Array(Int32)
+      return [] of Int32 if @cron || other.cron # cron windows may overlap; they are simply a union
       return [] of Int32 unless @start_min < other.end_min && other.start_min < @end_min
       @days & other.days
     end
@@ -147,6 +275,32 @@ module Jane
     def next_start(time : Time) : Time?
       return nil if active?(time)
       @windows.compact_map(&.next_start(time)).min?
+    end
+
+    # A `schedule "<cron>"` is among the windows.
+    def cron? : Bool
+      @windows.any?(&.cron)
+    end
+
+    # Whether a check should run now, given when it last ran (nil = never).
+    # Inside a plain window it runs every cycle. Inside a cron window it runs
+    # when a minute matching the cron's minute field has passed since the last
+    # run, so `*/15` means every 15 minutes whatever the daemon cycle is.
+    def due?(last_run : Time?, now : Time) : Bool
+      return true if last_run.nil?
+      open = @windows.select(&.covers?(now))
+      return true if open.empty? || open.any? { |w| w.cron.nil? }
+      crons = open.compact_map(&.cron)
+      # Every whole minute after the last run's minute, up to now's.
+      from = last_run.at_beginning_of_minute
+      t = now.at_beginning_of_minute
+      steps = 0
+      while t > from && steps < 1440
+        return true if crons.any?(&.minute?(t))
+        t -= 1.minute
+        steps += 1
+      end
+      false
     end
 
     # No stanzas means "always".

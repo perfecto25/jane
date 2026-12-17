@@ -18,6 +18,9 @@ require "./shell"
 ##   ok → failing     commands
 ##   still failing    commands again every `repeat` cycles, if set
 ##   failing → ok     recovery_commands
+##
+## `then unmonitor` calls the unmonitor hook on ok → failing; the daemon then
+## stops running the service (and the services that depend on it).
 
 module Jane
   class Engine
@@ -33,8 +36,19 @@ module Jane
       property last_out : Monitor::Check? = nil
     end
 
-    def initialize(@runner : Runner)
+    # Called with (service, check name) when a rule with `then unmonitor`
+    # starts failing.
+    alias UnmonitorHook = Proc(String, String, Nil)
+
+    def initialize(@runner : Runner, @on_unmonitor : UnmonitorHook? = nil)
       @entries = {} of String => Entry
+    end
+
+    # Forgets the history of results belonging to these services, so that
+    # when they are monitored again they start from scratch.
+    def forget(services : Set(String)) : Nil
+      return if services.empty?
+      @entries.reject! { |_, e| (s = e.last_raw.try(&.service)) && services.includes?(s) }
     end
 
     def process(results : Array(Monitor::Check)) : Array(Monitor::Check)
@@ -62,6 +76,9 @@ module Jane
         entry.failing = true
         entry.failing_for = 0
         run(raw.name, policy.commands, policy.action)
+        if policy.unmonitor && (service = raw.service) && (hook = @on_unmonitor)
+          hook.call(service, raw.name)
+        end
       elsif failing
         entry.failing_for += 1
         if (every = policy.repeat) && every > 0 && entry.failing_for % every == 0

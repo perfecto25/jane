@@ -58,10 +58,47 @@ module Jane
           build_service(svc)
         end
 
+        depends = resolve_dependencies
+
         checks = CheckConfig.new(@cpu, @memory, @filesystems, @interfaces, @connections, @bandwidths, @processes, @files, @programs)
         defaults = DefaultsConfig.new(cycle: @cycle)
         @hq.try(&.transport = @transport)
-        Config.new(@log, checks, defaults, @hq, build_alert, @metrics, @top_procs)
+        config = Config.new(@log, checks, defaults, @hq, build_alert, @metrics, @top_procs)
+        config.depends = depends
+        config.system_name = @doc.services.find { |s| s.type == "system" }.try(&.name)
+        config
+      end
+
+      # `depends on` must name services of this file and must not loop.
+      # Returns every service name => the names it depends on.
+      private def resolve_dependencies : Hash(String, Array(String))
+        graph = {} of String => Array(String)
+        @doc.services.each { |svc| graph[svc.name] = svc.depends.uniq }
+
+        @doc.services.each do |svc|
+          svc.depends.each do |dep|
+            unless graph.has_key?(dep)
+              raise ParseError.new("'#{svc.name}' depends on '#{dep}', which is not a service in the control file", svc.pos)
+            end
+            raise ParseError.new("'#{svc.name}' cannot depend on itself", svc.pos) if dep == svc.name
+          end
+        end
+
+        # Depth-first search for a loop; `path` is the chain being followed.
+        done = Set(String).new
+        visit = uninitialized Proc(String, Array(String), Nil)
+        visit = ->(name : String, path : Array(String)) do
+          return if done.includes?(name)
+          if i = path.index(name)
+            svc = @doc.services.find! { |s| s.name == name }
+            raise ParseError.new("dependency loop: #{(path[i..] + [name]).join(" -> ")}", svc.pos)
+          end
+          graph[name].each { |dep| visit.call(dep, path + [name]) }
+          done << name
+          nil
+        end
+        graph.each_key { |name| visit.call(name, [] of String) }
+        graph
       end
 
       # ---------------------------------------------------------------- settings
@@ -132,8 +169,13 @@ module Jane
           warn(svc.pos, "'check #{svc.type}' is not supported yet; '#{svc.name}' was skipped")
           return
         end
-        warn(svc.pos, "'depends on' is not supported yet and was ignored") unless svc.depends.empty?
         every = every_cycles(svc)
+        svc.rules.each do |rule|
+          next unless rule.window
+          unless svc.type == "network" && rule.test.in?("total uploaded", "total downloaded", "uploaded", "downloaded")
+            raise ParseError.new("'in last ...' only applies to 'total uploaded' and 'total downloaded' in 'check network'", rule.pos)
+          end
+        end
 
         case svc.type
         when "system"     then build_system(svc, every)
@@ -430,28 +472,37 @@ module Jane
 
       private def build_host(svc : Service, every : Int32)
         address = require_attr(svc, "address")
-        probes = [] of Tuple(PortProbe, Policy)
+        probes = [] of Tuple(PortProbe | PingProbe, Policy)
         svc.rules.each do |rule|
-          if rule.test == "failed port"
+          case rule.test
+          when "failed port"
             probes << {port_probe(rule, rule.test_args, address), policy_for(svc, rule)}
+          when "failed ping", "failed icmp"
+            probes << {ping_probe(rule, address), policy_for(svc, rule)}
           else
             unsupported_test(svc, rule)
           end
         end
-        warn(svc.pos, "'check host #{svc.name}' has no 'if failed port' rule; nothing will be checked") if probes.empty?
-        # One result per rule: "web", or "web:443" with several ports, or
-        # "web:443 (2)" when two rules test the same port.
-        seen = Hash(Int32, Int32).new(0)
+        warn(svc.pos, "'check host #{svc.name}' has no 'if failed port' or 'if failed ping' rule; nothing will be checked") if probes.empty?
+        # One result per rule: "web", or "web:443" / "web:ping" with several
+        # rules, or "web:443 (2)" when two rules test the same thing.
+        seen = Hash(String, Int32).new(0)
         probes.each do |probe, policy|
-          seen[probe.port] += 1
-          name = probes.size == 1 ? svc.name : "#{svc.name}:#{probe.port}"
-          name += " (#{seen[probe.port]})" if seen[probe.port] > 1
-          conn = ConnectionCheck.new(nil, address, probe.port, svc.tags.dup)
+          label = probe.is_a?(PortProbe) ? (probe.udp ? "#{probe.port}/udp" : probe.port.to_s) : "ping"
+          seen[label] += 1
+          name = probes.size == 1 ? svc.name : "#{svc.name}:#{label}"
+          name += " (#{seen[label]})" if seen[label] > 1
+          conn = ConnectionCheck.new(nil, probe.address, probe.is_a?(PortProbe) ? probe.port : 0, svc.tags.dup)
           conn.every = every
           conn.schedule = Schedule.new(svc.schedules)
           conn.policy = policy
-          conn.expect = probe.expect
-          conn.probe = probe
+          case probe
+          when PortProbe
+            conn.expect = probe.expect
+            conn.probe = probe
+          else
+            conn.ping = probe
+          end
           @connections[name] = conn
         end
       end
@@ -468,8 +519,33 @@ module Jane
         net.every = every
         net.schedule = Schedule.new(svc.schedules)
         svc.rules.each do |rule|
-          if rule.test == "link down" || rule.test == "failed link"
+          case rule.test
+          when "link down", "failed link"
             net.policy = policy_for(svc, rule)
+          when "link errors"
+            net.rules << InterfaceRule.new("errors", Op::GT, policy: policy_for(svc, rule))
+          when "link", "link capacity", "link speed", "link duplex"
+            unless rule.op == Op::Changed
+              raise ParseError.new("use 'if changed link capacity' (link speed or duplex changed), or 'if link down'", rule.pos)
+            end
+            net.rules << InterfaceRule.new("capacity", Op::Changed, policy: policy_for(svc, rule))
+          when "saturation"
+            v = single_number(rule)
+            unless v.unit == "%"
+              raise ParseError.new("'saturation' needs a percentage, e.g. 'if saturation > 90%', got #{v}", rule.pos)
+            end
+            net.rules << InterfaceRule.new("saturation", comparison(rule), v.num.not_nil!, :percent, policy: policy_for(svc, rule))
+          when "upload", "download", "upload rate", "download rate"
+            amount, kind = traffic_rate(rule)
+            net.rules << InterfaceRule.new(rule.test.chomp(" rate"), comparison(rule), amount, kind, policy: policy_for(svc, rule))
+          when "total uploaded", "total downloaded", "uploaded", "downloaded"
+            amount, kind = traffic_total(rule)
+            window = rule.window || raise ParseError.new("'#{rule.test}' needs a window, e.g. 'if total downloaded > 1 GB in last 2 hours'", rule.pos)
+            if window > 86400
+              raise ParseError.new("the window of '#{rule.test}' can be at most 1 day", rule.pos)
+            end
+            test = rule.test.ends_with?("uploaded") ? "total_up" : "total_down"
+            net.rules << InterfaceRule.new(test, comparison(rule), amount, kind, window, policy_for(svc, rule))
           else
             unsupported_test(svc, rule)
           end
@@ -524,7 +600,8 @@ module Jane
           action: rule.action.kind.to_s.downcase,
           commands: commands,
           repeat: rule.action.repeat,
-          recovery_commands: recovery
+          recovery_commands: recovery,
+          unmonitor: rule.action.kind.unmonitor?
         )
       end
 
@@ -539,15 +616,21 @@ module Jane
         when .stop?
           [program(svc, rule, "stop")]
         when .restart?
-          [program(svc, rule, "stop"), program(svc, rule, "start")]
-        else # unmonitor
-          warn(rule.pos, "'then unmonitor' is not supported yet; the rule will only alert")
+          # A `check program` with no stop program just runs its start program
+          # (or, failing that, its own command) again.
+          if svc.type == "program" && svc.stop_program.nil?
+            [program(svc, rule, "start")]
+          else
+            [program(svc, rule, "stop"), program(svc, rule, "start")]
+          end
+        else # unmonitor: no command; the Engine's unmonitor hook handles it
           [] of String
         end
       end
 
       private def program(svc : Service, rule : Rule, which : String) : String
         cmd = which == "start" ? svc.start_program : svc.stop_program
+        cmd ||= svc.attrs["path"]? if svc.type == "program" && which == "start"
         unless cmd
           raise ParseError.new("'then #{rule.action.kind.to_s.downcase}' needs '#{which} program = \"<command>\"' in 'check #{svc.type} #{svc.name}'", rule.pos)
         end
@@ -601,7 +684,55 @@ module Jane
         unique.sort_by { |t| {t.unit == :percent ? 0 : 1, t.value} }
       end
 
-      # <port> [type tcp|tcpssl] [protocol http|https] [request "/path"]
+      # [type echo] [count N] [with timeout N seconds] [interface IF]
+      # [family ipv4|ipv6] [size N] [address HOST]    (with/and/using are filler)
+      private def ping_probe(rule : Rule, default_address : String) : PingProbe
+        probe = PingProbe.new(default_address)
+        rest = rule.test_args.dup
+        take = ->(what : String) {
+          rest.shift? || raise ParseError.new("expected #{what} at the end of '#{rule.test}'", rule.pos)
+        }
+        take_int = ->(what : String, min : Int32) {
+          tok = take.call("a number after '#{what}'")
+          n = tok.to_i? || raise ParseError.new("expected a number after '#{what}', got '#{tok}'", rule.pos)
+          raise ParseError.new("'#{what}' must be at least #{min}, got #{n}", rule.pos) if n < min
+          n
+        }
+        until rest.empty?
+          key = rest.shift.downcase
+          case key
+          when "with", "and", "using", "use"
+            next
+          when "type"
+            value = take.call("echo").downcase
+            raise ParseError.new("only ICMP 'type echo' is supported, got 'type #{value}'", rule.pos) unless value == "echo"
+          when "count"
+            probe.count = take_int.call("count", 1)
+            raise ParseError.new("'count' can be at most 100", rule.pos) if probe.count > 100
+          when "timeout"
+            probe.timeout = take_int.call("timeout", 1)
+            rest.shift if rest.first?.try(&.downcase.in?("s", "sec", "second", "seconds"))
+          when "size"
+            probe.size = take_int.call("size", 0)
+          when "interface"
+            probe.interface = take.call("an interface name after 'interface'")
+          when "address"
+            probe.address = take.call("a host name or address after 'address'")
+          when "family"
+            case value = take.call("ipv4 or ipv6").downcase
+            when "ipv4" then probe.family = 4
+            when "ipv6" then probe.family = 6
+            else
+              raise ParseError.new("'family' must be ipv4 or ipv6, got '#{value}'", rule.pos)
+            end
+          else
+            raise ParseError.new("unknown ping option '#{key}', expected count, timeout, size, interface, address or family", rule.pos)
+          end
+        end
+        probe
+      end
+
+      # <port> [type tcp|tcpssl|udp] [protocol http|https|dns|ntp] [send "<text>"] [request "/path"]
       # [hostheader "name"] [status <op> <code>] [content = "<regex>"]
       # [expect "<regex>"] [certificate valid <op> <n> days] [timeout <n> seconds]
       # [ssl options {verify: enable}]     (with/and/using are filler)
@@ -637,19 +768,23 @@ module Jane
           when "with", "and", "using", "use"
             next
           when "type"
-            case value = take.call("tcp or tcpssl").downcase
+            case value = take.call("tcp, tcpssl or udp").downcase
             when "tcp"    then nil
             when "tcpssl" then probe.ssl = true
+            when "udp"    then probe.udp = true
             else
-              raise ParseError.new("only TCP ports are supported, got 'type #{value}'", rule.pos)
+              raise ParseError.new("'type' must be tcp, tcpssl or udp, got '#{value}'", rule.pos)
             end
           when "protocol"
             case value = take.call("a protocol").downcase
             when "http"  then probe.http = true
             when "https" then probe.http = probe.ssl = true
+            when "dns", "ntp" then probe.udp_protocol = value
             else
               warn(rule.pos, "protocol tests ('protocol #{value}') are not supported yet; only the TCP connection is checked")
             end
+          when "send"
+            probe.send = unescape(take.call("a string after 'send'"))
           when "request"
             path = take.call("a path after 'request'")
             unless path.starts_with?('/')
@@ -710,6 +845,19 @@ module Jane
           end
         end
 
+        if probe.udp
+          if probe.http || probe.ssl || probe.cert_op
+            raise ParseError.new("'type udp' can't be combined with http, https, tcpssl, ssl or certificate tests", rule.pos)
+          end
+          if probe.send && probe.udp_protocol
+            raise ParseError.new("'send' can't be combined with 'protocol #{probe.udp_protocol}', which sends its own request", rule.pos)
+          end
+        elsif probe.udp_protocol
+          warn(rule.pos, "protocol tests ('protocol #{probe.udp_protocol}') are not supported over TCP; only the TCP connection is checked. Use 'type udp'")
+          probe.udp_protocol = nil
+        elsif probe.send
+          raise ParseError.new("'send' needs 'type udp'", rule.pos)
+        end
         if !probe.http && (probe.status_op || probe.content || probe.host_header || probe.request != "/")
           raise ParseError.new("request, hostheader, status and content need 'protocol http' or 'protocol https'", rule.pos)
         end
@@ -720,6 +868,20 @@ module Jane
           raise ParseError.new("'certificate valid' needs TLS: 'protocol https' or 'type tcpssl'", rule.pos)
         end
         probe
+      end
+
+      # \r \n \t \\ \" and \xNN in a `send "..."` string.
+      private def unescape(text : String) : String
+        text.gsub(/\\(x[0-9a-fA-F]{2}|.)/) do |_, m|
+          e = m[1]
+          case e[0]
+          when 'r' then "\r"
+          when 'n' then "\n"
+          when 't' then "\t"
+          when 'x' then String.new(Bytes[e[1..].to_i(16).to_u8])
+          else          e
+          end
+        end
       end
 
       private def comparison(rule : Rule) : Op
@@ -772,6 +934,36 @@ module Jane
           {v.num.not_nil! * mult / per, :bytes_rate}
         else
           raise ParseError.new("'#{rule.test}' needs bytes or operations per period, got #{v}", rule.pos)
+        end
+      end
+
+      # 500 kB/s → {512000.0, :bytes_rate};  1000 packets/s → {1000.0, :packets_rate}
+      private def traffic_rate(rule : Rule) : Tuple(Float64, Symbol)
+        v = single_number(rule)
+        base, slash, period = (v.unit || "").partition('/')
+        per = RATE_PERIODS[period]?
+        if slash.empty? || per.nil?
+          raise ParseError.new("'#{rule.test}' needs a rate, e.g. 500 kB/s or 1000 packets/s, got #{v}", rule.pos)
+        end
+        if base.in?("packet", "packets", "pkt", "pkts")
+          {v.num.not_nil! / per, :packets_rate}
+        elsif mult = BYTE_UNITS[base]?
+          {v.num.not_nil! * mult / per, :bytes_rate}
+        else
+          raise ParseError.new("'#{rule.test}' needs bytes or packets per period, got #{v}", rule.pos)
+        end
+      end
+
+      # 1 GB → {1073741824.0, :bytes};  900000 packets → {900000.0, :packets}
+      private def traffic_total(rule : Rule) : Tuple(Float64, Symbol)
+        v = single_number(rule)
+        unit = v.unit || ""
+        if unit.in?("packet", "packets", "pkt", "pkts")
+          {v.num.not_nil!, :packets}
+        elsif mult = BYTE_UNITS[unit]?
+          {v.num.not_nil! * mult, :bytes}
+        else
+          raise ParseError.new("'#{rule.test}' needs a size or a packet count (e.g. 1 GB or 900000 packets), got #{v}", rule.pos)
         end
       end
 

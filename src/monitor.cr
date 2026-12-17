@@ -41,6 +41,10 @@ module Jane
       @[JSON::Field(ignore: true)]
       property policy : Policy = Policy.new
 
+      # The control-file service this result belongs to (`check process sshd` → "sshd").
+      @[JSON::Field(ignore: true)]
+      property service : String? = nil
+
       # Threshold levels (`> 80, 90, 95 %`): each level is its own result for
       # the Engine (own window and actions), and `collapse_levels` merges the
       # levels sharing a group into one row. `level` ranks them, 0 = lowest.
@@ -74,6 +78,7 @@ module Jane
       # is outside its `schedule`). The measured value is dropped, being stale.
       def unmonitored(message : String) : Check
         c = Check.new(@name, :unmonitored, "-", @threshold, message, @tags.dup, @description, @policy)
+        c.service = @service
         c.group = @group
         c.group_name = @group_name
         c.level = @level
@@ -87,6 +92,7 @@ module Jane
 
       private def copy(name : String, status : Symbol, message : String) : Check
         c = Check.new(name, status, @current, @threshold, message, @tags.dup, @description, @policy)
+        c.service = @service
         c.group = @group
         c.group_name = @group_name
         c.level = @level
@@ -116,57 +122,57 @@ module Jane
     # With a Scheduler (daemon mode), checks with `every N` only run every Nth
     # cycle and checks with `schedule` stanzas only inside those windows;
     # otherwise every check runs.
-    def self.perform_checks(config : Config, scheduler : Scheduler? = nil) : Array(Check)
+    def self.perform_checks(config : Config, scheduler : Scheduler? = nil, disabled : Set(String) = Set(String).new) : Array(Check)
       results = [] of Check
       checks = config.check
 
       if cpu_check = checks.cpu
-        results.concat scheduled(scheduler, "cpu", cpu_check.every, cpu_check.schedule, cpu_check.tags) { Cpu.check_cpu(cpu_check) }
+        results.concat scheduled(scheduler, disabled, config, "cpu", cpu_check.every, cpu_check.schedule, cpu_check.tags) { Cpu.check_cpu(cpu_check) }
       end
 
       if mem_check = checks.memory
-        results.concat scheduled(scheduler, "memory", mem_check.every, mem_check.schedule, mem_check.tags) { Memory.check_memory(mem_check) }
+        results.concat scheduled(scheduler, disabled, config, "memory", mem_check.every, mem_check.schedule, mem_check.tags) { Memory.check_memory(mem_check) }
       end
 
       checks.filesystems.each do |name, fs_check|
-        results.concat scheduled(scheduler, "filesystem:#{name}", fs_check.every, fs_check.schedule, fs_check.tags) {
+        results.concat scheduled(scheduler, disabled, config, "filesystem:#{name}", fs_check.every, fs_check.schedule, fs_check.tags) {
           Filesystem.check_filesystem(name, fs_check, config.defaults.cycle)
         }
       end
 
       checks.network_interfaces.each do |name, iface_check|
-        results.concat scheduled(scheduler, "interface:#{name}", iface_check.every, iface_check.schedule, iface_check.tags, iface_check.policy) {
+        results.concat scheduled(scheduler, disabled, config, "interface:#{name}", iface_check.every, iface_check.schedule, iface_check.tags) {
           Network::Interface.check_iface(name, iface_check)
         }
       end
 
       checks.network_connections.each do |name, conn_check|
-        results.concat scheduled(scheduler, "connection:#{name}", conn_check.every, conn_check.schedule, conn_check.tags, conn_check.policy) {
+        results.concat scheduled(scheduler, disabled, config, "connection:#{name}", conn_check.every, conn_check.schedule, conn_check.tags, conn_check.policy) {
           Network::Connection.check_connection(name, conn_check, config.defaults.cycle - 1)
         }
       end
 
       checks.network_bandwidths.each do |name, bw_check|
-        results.concat scheduled(scheduler, "bandwidth:#{name}", bw_check.every, bw_check.schedule, bw_check.tags, bw_check.policy) {
+        results.concat scheduled(scheduler, disabled, config, "bandwidth:#{name}", bw_check.every, bw_check.schedule, bw_check.tags, bw_check.policy) {
           Network::Bandwidth.check_bandwidth(name, bw_check, config.defaults.cycle - 1)
         }
       end
 
       checks.processes.each do |name, proc_check|
         # The process check sets policies itself: existence vs. each resource rule.
-        results.concat scheduled(scheduler, "process:#{name}", proc_check.every, proc_check.schedule, proc_check.tags) {
+        results.concat scheduled(scheduler, disabled, config, "process:#{name}", proc_check.every, proc_check.schedule, proc_check.tags) {
           ProcessChecker.check_process(name, proc_check, config.defaults.cycle)
         }
       end
 
       checks.files.each do |name, file_check|
-        results.concat scheduled(scheduler, "file:#{name}", file_check.every, file_check.schedule, file_check.tags) {
+        results.concat scheduled(scheduler, disabled, config, "file:#{name}", file_check.every, file_check.schedule, file_check.tags) {
           FileChecker.check_file(name, file_check)
         }
       end
 
       checks.programs.each do |name, prog_check|
-        results.concat scheduled(scheduler, "program:#{name}", prog_check.every, prog_check.schedule, prog_check.tags) {
+        results.concat scheduled(scheduler, disabled, config, "program:#{name}", prog_check.every, prog_check.schedule, prog_check.tags) {
           ProgramChecker.check_program(name, prog_check, config.defaults.cycle)
         }
       end
@@ -180,11 +186,18 @@ module Jane
     # Runs one check (through the scheduler when there is one) and stamps its
     # results with the check's tags. `policy` is only for checks that produce a
     # single result; checks with several results set their policies themselves.
-    private def self.scheduled(scheduler : Scheduler?, key : String, every : Int32, schedule : Schedule, tags : Array(String),
+    private def self.scheduled(scheduler : Scheduler?, disabled : Set(String), config : Config, key : String, every : Int32,
+                               schedule : Schedule, tags : Array(String),
                                policy : Policy? = nil, &block : -> Array(Check)) : Array(Check)
+      # `check system` has no name in the key; the others are "type:name".
+      service = key.includes?(':') ? key.partition(':')[2] : config.system_name
+      # Unmonitored by `then unmonitor` or `jane unmonitor <service>`: not run at all.
+      return [] of Check if service && disabled.includes?(service)
+
       # Outside its `schedule` windows (daemon only) a check doesn't run; it
       # is reported as "unmonitored" instead. `jane -s` runs everything.
-      if scheduler && !schedule.active?(now = Time.local)
+      now = Time.local
+      if scheduler && !schedule.active?(now)
         return idle_results(scheduler, key, schedule, tags, now)
       end
 
@@ -192,11 +205,12 @@ module Jane
         results = block.call
         results.each do |c|
           c.tags.concat(tags)
+          c.service = service
           c.policy = policy if policy
         end
         results
       }
-      scheduler ? scheduler.run(key, every) { run.call } : run.call
+      scheduler ? scheduler.run(key, every, schedule, now) { run.call } : run.call
     end
 
     # What an out-of-schedule check reports: its last results (same names, so
@@ -335,11 +349,13 @@ module Jane
     # display_status — runs checks and prints a table to stdout
     # ------------------------------------------------------------------
     def self.display_status(config : Config, config_path : String = DEFAULT_CONFIG)
-      results = collapse_levels(perform_checks(config))
       unmonitored_tags = State.unmonitored_tags(config_path)
+      disabled = State.unmonitored_services(config_path).to_set
+      results = collapse_levels(perform_checks(config))
+      skipped = ->(c : Check) { c.tags.any? { |t| unmonitored_tags.includes?(t) } || ((s = c.service) && disabled.includes?(s)) }
 
-      monitored = results.reject { |c| c.tags.any? { |t| unmonitored_tags.includes?(t) } }
-      unmonitored = results.select { |c| c.tags.any? { |t| unmonitored_tags.includes?(t) } }
+      monitored = results.reject(&skipped)
+      unmonitored = results.select(&skipped)
 
       sorted = monitored.sort_by { |c| c.alert? ? 0 : 1 }
       print_status_table(sorted)

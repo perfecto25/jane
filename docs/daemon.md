@@ -16,7 +16,7 @@ These modes are exclusive. With HQ enabled, no email is sent from the agent.
 Each mode loops forever:
 
 ```
-run due checks (`every`, `schedule`) → drop unmonitored tags (state.json) → rule engine (cycle windows, actions) → send / alert → sleep cycle
+run due checks (`every`, `schedule` windows, cron minutes) → drop unmonitored tags (state.json) → rule engine (cycle windows, actions) → send / alert → sleep cycle
 ```
 
 If a cycle raises an error, the error is logged (`Error in daemon loop` / `Error in alert loop`) and the loop continues with the next cycle.
@@ -32,6 +32,7 @@ Every cycle Jane builds this payload:
   "checks":      [ /* Monitor::Check objects, see architecture.md */ ],
   "metrics":     { /* host metrics, see "Metrics" below; omitted with `set metrics off` */ },
   "unmonitored": [ "tag1", "tag2" ],
+  "unmonitored_services": [ "db", "app" ],
   "config":      { "format": "control", "source": "<text of the main control file>" }
 }
 ```
@@ -249,10 +250,10 @@ They go to stdout, or to the file given with `set log <file>`. See [Configuratio
 
 ## State file
 
-`state.json` sits next to the config file and holds the unmonitored tags:
+`state.json` sits next to the config file and holds the unmonitored tags (`jane unmonitor <tag>`) and unmonitored services (`jane unmonitor <service>` or `then unmonitor`):
 
 ```json
-{"unmonitored_tags":["process"]}
+{"unmonitored_tags":["process"],"unmonitored_services":["db","app"]}
 ```
 
 `jane monitor` / `jane unmonitor` write it, and the daemon reads it every cycle. If it is missing or unreadable, Jane treats it as "nothing unmonitored". The file is safe to edit by hand.
